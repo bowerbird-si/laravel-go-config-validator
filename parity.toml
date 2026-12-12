@@ -1,0 +1,147 @@
+# The PHP parity contract for this port. Format: the kit's parity/README.md.
+# Validate with `scripts/kit parity validate`; the README's parity table is generated from it.
+schema = 1
+
+[upstream]
+package = "ashallendesign/laravel-config-validator"
+version = "3.0.0"
+commit = "e5dc18466fccc74acd91fe42fe3fee9a9d7a7b96"
+license = "MIT"
+url = "https://github.com/ash-jc-allen/laravel-config-validator"
+
+[fixtures]
+# Shared fixtures owned by laravel-rust-config-validator v0.1.0. `scripts/kit parity sync`
+# copies them into `path` and updates `count`; the owner's ability ids are shared.
+count = 16
+source = "github.com/bowerbird-si/laravel-rust-config-validator@4a4b55fd6a68e6f80f78a74a065fde55942b9c72:conformance/fixtures"
+path = "testdata/conformance"
+
+[parity]
+level = "partial"
+verified = 2026-12-12
+
+[[ability]]
+id = "rule.make"
+upstream = "Rule::make($fieldName)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "rule.rules"
+upstream = "Rule::rules(array $rules)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "rule.messages"
+upstream = "Rule::messages(array $messages)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "rule.environments"
+upstream = "Rule::environments(array $environments)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "rule.env-constants"
+upstream = "Rule::ENV_PRODUCTION, Rule::ENV_LOCAL, Rule::ENV_TESTING"
+status = "planned"
+core = false
+
+[[ability]]
+id = "rule.getters"
+upstream = "Rule::getFieldName(), getRules(), getMessages(), getEnvironments()"
+status = "planned"
+core = false
+
+[[ability]]
+id = "validator.run-inline"
+upstream = "ConfigValidator::runInline(array $ruleGroups)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.run"
+upstream = "ConfigValidator::run(array $configFiles, ?string $validationFolderPath)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.throw-on-failure"
+upstream = "ConfigValidator::throwExceptionOnFailure(bool)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.errors"
+upstream = "ConfigValidator::errors()"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.preserve-key-names"
+upstream = "Preserves dotted config key names in validation error messages"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.environment-filtering"
+upstream = "Skips rules whose environments list excludes the current app environment"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.nested-keys"
+upstream = "Validates nested dotted config keys (e.g. maintenance.driver, from.address)"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.custom-messages"
+upstream = "Applies custom per-rule error messages for a config field"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.custom-closure-rule"
+upstream = "Supports custom closure validation rules"
+status = "planned"
+core = true
+
+[[ability]]
+id = "validator.errors-missing-ruleset"
+upstream = "NoValidationFilesFoundException / DirectoryNotFoundException"
+status = "planned"
+core = false
+
+[[ability]]
+id = "command.config-validate"
+upstream = "php artisan config:validate --files=..."
+status = "planned"
+core = true
+
+[[ability]]
+id = "command.config-validate-no-value-leak"
+upstream = "validate-config.blade.php command output"
+status = "planned"
+core = true
+
+[[ability]]
+id = "command.make-config-validation"
+upstream = "php artisan make:config-validation"
+status = "planned"
+core = false
+
+[[ability]]
+id = "provider.publish-defaults"
+upstream = "vendor:publish --tag=config-validator-defaults-laravel-*"
+status = "planned"
+core = false
+
+[[ability]]
+id = "provider.boot-validation"
+upstream = "ConfigValidatorProvider registration and boot-time validation"
+status = "planned"
+core = true
