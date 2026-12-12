@@ -6,14 +6,11 @@
 
 Go port of [`ashallendesign/laravel-config-validator`](https://github.com/ash-jc-allen/laravel-config-validator) 3.0.0: validate application configuration at boot or via `config:validate`, without printing config values.
 
-It aims to produce the same output as the PHP package on Laravel for Go, and is tested against fixtures
-that PHP itself generates.
-
-**Status:** in development, not released yet.
+The module has two packages. The root `configvalidator` package imports only the Go standard library and builds on 32-bit `GOARCH=386`: it provides the immutable `Rule` builder, built-in and custom validation checks, the `Validator` runner, typed errors, default rulesets, and secret-safe report formatting. `laravelconfigvalidator` integrates with Laravel for Go v0.3.0, reusing `go.laravel.com/validation` rules, checking configuration at boot, and registering the `config:validate` console command.
 
 ## Quick start
 
-```sh
+```shellscript
 go get github.com/bowerbird-si/laravel-go-config-validator
 ```
 
@@ -56,7 +53,27 @@ func Example() {
 }
 ```
 
-The same code is in [`example_test.go`](example_test.go); CI compiles it, and runs it when it has an `// Output:` line.
+This matches [`example_test.go`](example_test.go); CI compiles and runs it.
+
+In a Laravel for Go application, register `laravelconfigvalidator.New(...)` in `bootstrap/app.go` and reuse `go.laravel.com/validation/rule`:
+
+```go
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelconfigvalidator.New(
+			laravelconfigvalidator.WithRuleset("app", []configvalidator.Rule{
+				laravelconfigvalidator.Rule("name", rule.Required, rule.String),
+				laravelconfigvalidator.Rule("url", rule.Required, rule.URL),
+				laravelconfigvalidator.Rule("key", rule.Required, rule.String).
+					Environments(configvalidator.EnvProduction),
+			}),
+			laravelconfigvalidator.WithValidateOnBoot(true),
+		),
+	},
+}
+```
+
+This matches [`laravelconfigvalidator/example_test.go`](laravelconfigvalidator/example_test.go). Run `go run . config:validate --files=app --environment=production` to check configuration from the CLI.
 
 ## PHP parity
 
@@ -72,11 +89,14 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 
 ## Differences from PHP
 
-None yet. Every deliberate difference is listed here, with its reason.
+Every deliberate difference is recorded in [`parity.toml`](parity.toml) and detailed in [Migrating from PHP](docs/migrating-from-php.md):
+
+- **Rulesets are Go code (`validator.run`, `command.make-config-validation`):** instead of dynamically requiring PHP files from `config-validation/*.php`, register rulesets in Go with `Validator.RegisterRuleset` or `laravelconfigvalidator.WithRuleset`. Section filtering (`--files=app,mail`) is preserved, and `make:config-validation` is omitted because there are no PHP stub files to generate.
+- **No raw config values in command output (`command.config-validate-no-value-leak`):** PHP's `validate-config.blade.php` prints raw config values. `FormatReport` and `config:validate` intentionally print only dotted config key names and failed rule messages so secrets (application keys, database passwords, API tokens) never leak.
 
 ## Installation and configuration
 
-See the [guide](https://github.com/bowerbird-si/laravel-go-config-validator/blob/main/docs/index.md).
+See the [guide](docs/index.md), [Getting started](docs/getting-started.md), [Cookbook](docs/cookbook.md), and [Security](docs/security.md).
 
 ## Compatibility
 
@@ -87,7 +107,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-config-validator/blob
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-32 tests · 16 PHP fixtures (counted by `kit readme`)
+33 tests · 16 PHP fixtures (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->

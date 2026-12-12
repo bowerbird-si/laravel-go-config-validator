@@ -1,0 +1,71 @@
+tagline = "Validate Laravel for Go application configuration at boot or with config:validate, without printing secret values."
+lead = "Go port of `ashallendesign/laravel-config-validator` v3.0.0, verified against 16 shared PHP 8.4 fixtures. Includes a standard-library-only core with immutable `Rule` builder, built-in and custom checks, and secret-safe reporting, plus a Laravel for Go v0.3.0 adapter that reuses `go.laravel.com/validation` rules, checks config at boot, and registers `config:validate`."
+install = "go get github.com/bowerbird-si/laravel-go-config-validator"
+
+[[feature]]
+title = "Standard-library core"
+text = "The root `configvalidator` package imports only the Go standard library and builds on 32-bit `GOARCH=386`."
+
+[[feature]]
+title = "Reuses framework validation rules"
+text = "`laravelconfigvalidator.Rule` and `FromValidationRule` run `go.laravel.com/validation/rule` checks while preserving dotted config key names."
+
+[[feature]]
+title = "Boot-time validation"
+text = "Enable `WithValidateOnBoot(true)` to fail application startup before serving traffic when production settings are missing or invalid."
+
+[[feature]]
+title = "`config:validate` command"
+text = "Run `config:validate --files=app,mail --environment=production` in deploys and CI pipelines with exit code 0 or 1."
+
+[[feature]]
+title = "Secret-safe output"
+text = "Errors, `%v` formatters, and command reports print only dotted key names and failed rule messages—never raw config values."
+
+[[example]]
+title = "Validate config with the stdlib core"
+text = "Register section rulesets and validate a config map with zero framework dependencies."
+lang = "go"
+code = '''
+validator := configvalidator.New(configvalidator.EnvProduction).
+	RegisterRuleset("app", []configvalidator.Rule{
+		configvalidator.Make("name").Rules(configvalidator.Required(), configvalidator.String()),
+		configvalidator.Make("url").Rules(configvalidator.Required(), configvalidator.URL()),
+		configvalidator.Make("debug").
+			Rules(configvalidator.Required(), configvalidator.Boolean()).
+			Environments(configvalidator.EnvProduction),
+	})
+
+passed, err := validator.Run(cfg)
+'''
+
+[[example]]
+title = "Register boot-time validation in Laravel for Go"
+text = "Reuse `go.laravel.com/validation/rule` inside `bootstrap/app.go` and register `config:validate`."
+lang = "go"
+code = '''
+opts := laravel.Options{
+	Packages: []laravel.Package{
+		laravelconfigvalidator.New(
+			laravelconfigvalidator.WithRuleset("app", []configvalidator.Rule{
+				laravelconfigvalidator.Rule("name", rule.Required, rule.String),
+				laravelconfigvalidator.Rule("url", rule.Required, rule.URL),
+				laravelconfigvalidator.Rule("key", rule.Required, rule.String).
+					Environments(configvalidator.EnvProduction),
+			}),
+			laravelconfigvalidator.WithValidateOnBoot(true),
+		),
+	},
+}
+'''
+
+[[example]]
+title = "Validate a typed config struct"
+text = "Validate custom Go config structs directly with `go.laravel.com/validation` and secret-safe error keys."
+lang = "go"
+code = '''
+err := laravelconfigvalidator.ValidateStruct(ctx, "billing", &billingCfg,
+	rule.Field(&billingCfg.Endpoint, rule.Required, rule.URL),
+	rule.Field(&billingCfg.Retries, rule.Between(1, 10)),
+)
+'''
