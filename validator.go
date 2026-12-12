@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"maps"
 	"reflect"
 	"slices"
 	"strconv"
@@ -139,7 +140,7 @@ func (v *Validator) Run(config map[string]any, sections ...string) (bool, error)
 }
 
 // RunContext is like [Validator.Run] but propagates ctx to context-aware custom
-// checks and aborts early if ctx is canceled.
+// checks and aborts cleanly if ctx is canceled.
 func (v *Validator) RunContext(ctx context.Context, config map[string]any, sections ...string) (bool, error) {
 	if v == nil {
 		return false, ErrNoRulesetsFound
@@ -149,6 +150,9 @@ func (v *Validator) RunContext(ctx context.Context, config map[string]any, secti
 	}
 	v.errors = make(map[string][]string)
 
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
 	if len(v.rulesets) == 0 {
 		return false, ErrNoRulesetsFound
 	}
@@ -188,7 +192,7 @@ func (v *Validator) RunInline(config map[string]any, ruleGroups map[string][]Rul
 }
 
 // RunInlineContext is like [Validator.RunInline] but propagates ctx to
-// context-aware custom checks and aborts early if ctx is canceled.
+// context-aware custom checks and aborts cleanly if ctx is canceled.
 func (v *Validator) RunInlineContext(ctx context.Context, config map[string]any, ruleGroups map[string][]Rule) (bool, error) {
 	if v == nil {
 		return false, ErrNoRulesetsFound
@@ -196,6 +200,12 @@ func (v *Validator) RunInlineContext(ctx context.Context, config map[string]any,
 	if ctx == nil {
 		ctx = context.Background()
 	}
+	v.errors = make(map[string][]string)
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
 	names := make([]string, 0, len(ruleGroups))
 	for name := range ruleGroups {
 		names = append(names, name)
@@ -211,6 +221,8 @@ func (v *Validator) RunInlineContext(ctx context.Context, config map[string]any,
 // ValidateStruct converts cfg to a JSON-backed configuration map under section
 // and validates it against rules.
 //
+// Rejects nil values and typed nil pointers with [*SerializationError].
+//
 // Security: if cfg fails to serialize, returns [*SerializationError] naming
 // only section, never forwarding the underlying serializer error string.
 func (v *Validator) ValidateStruct(section string, cfg any, rules []Rule) (bool, error) {
@@ -220,6 +232,21 @@ func (v *Validator) ValidateStruct(section string, cfg any, rules []Rule) (bool,
 // ValidateStructContext is like [Validator.ValidateStruct] with context
 // propagation.
 func (v *Validator) ValidateStructContext(ctx context.Context, section string, cfg any, rules []Rule) (bool, error) {
+	if v == nil {
+		return false, ErrNoRulesetsFound
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	v.errors = make(map[string][]string)
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+	if isNilStructTarget(cfg) {
+		return false, &SerializationError{Section: section}
+	}
+
 	raw, err := json.Marshal(cfg)
 	if err != nil {
 		return false, &SerializationError{Section: section}
@@ -227,7 +254,7 @@ func (v *Validator) ValidateStructContext(ctx context.Context, section string, c
 	dec := json.NewDecoder(bytes.NewReader(raw))
 	dec.UseNumber()
 	var decoded any
-	if err := dec.Decode(&decoded); err != nil {
+	if err := dec.Decode(&decoded); err != nil || decoded == nil {
 		return false, &SerializationError{Section: section}
 	}
 	root := map[string]any{
@@ -236,11 +263,20 @@ func (v *Validator) ValidateStructContext(ctx context.Context, section string, c
 	return v.RunInlineContext(ctx, root, map[string][]Rule{section: rules})
 }
 
-// String returns a safe summary of v without exposing configuration values.
-func (v *Validator) String() string {
-	if v == nil {
-		return "configvalidator.Validator(<nil>)"
+func isNilStructTarget(cfg any) bool {
+	if cfg == nil {
+		return true
 	}
+	rv := reflect.ValueOf(cfg)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
+// String returns a safe summary of v without exposing configuration values.
+func (v Validator) String() string {
 	sections := make([]string, 0, len(v.rulesets))
 	for name := range v.rulesets {
 		sections = append(sections, name)
@@ -252,8 +288,14 @@ func (v *Validator) String() string {
 
 // GoString returns a safe Go-syntax summary of v without exposing configuration
 // values.
-func (v *Validator) GoString() string {
+func (v Validator) GoString() string {
 	return v.String()
+}
+
+// Format implements [fmt.Formatter] so %v, %+v, and %#v on both Validator and
+// *Validator never expose internal state beyond [Validator.String].
+func (v Validator) Format(f fmt.State, _ rune) {
+	_, _ = f.Write([]byte(v.String()))
 }
 
 type sectionGroup struct {
@@ -261,10 +303,25 @@ type sectionGroup struct {
 	rules   []Rule
 }
 
+type effectiveFieldRule struct {
+	fullKey  string
+	checks   []Check
+	messages map[string]string
+}
+
 func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, groups []sectionGroup) (bool, error) {
 	v.errors = make(map[string][]string)
-	var firstMessage string
-	hasFailure := false
+
+	if err := ctx.Err(); err != nil {
+		return false, err
+	}
+
+	// Build effective field rules matching PHP's ValidationRepository::push:
+	// skip non-matching environments first, then when duplicate applicable rules
+	// target the same dotted key, the later rule replaces earlier checks and
+	// merges custom messages while preserving first-seen key order.
+	effective := make([]effectiveFieldRule, 0)
+	indexByKey := make(map[string]int)
 
 	for _, group := range groups {
 		for _, rule := range group.rules {
@@ -276,40 +333,81 @@ func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, g
 			}
 
 			fullKey := group.section + "." + rule.fieldName
-			present, value := lookupDotted(config, fullKey)
+			if idx, exists := indexByKey[fullKey]; exists {
+				effective[idx].checks = slices.Clone(rule.rules)
+				if len(rule.messages) > 0 {
+					if effective[idx].messages == nil {
+						effective[idx].messages = make(map[string]string, len(rule.messages))
+					}
+					maps.Copy(effective[idx].messages, rule.messages)
+				}
+			} else {
+				var msgs map[string]string
+				if len(rule.messages) > 0 {
+					msgs = maps.Clone(rule.messages)
+				}
+				indexByKey[fullKey] = len(effective)
+				effective = append(effective, effectiveFieldRule{
+					fullKey:  fullKey,
+					checks:   slices.Clone(rule.rules),
+					messages: msgs,
+				})
+			}
+		}
+	}
 
-			isNullable := false
-			isNumericField := false
-			for _, check := range rule.rules {
-				if check.IsNullable() {
-					isNullable = true
-				}
-				if check.IsNumeric() {
-					isNumericField = true
-				}
+	var firstMessage string
+	hasFailure := false
+
+	for _, entry := range effective {
+		if err := ctx.Err(); err != nil {
+			return false, err
+		}
+
+		present, value := lookupDotted(config, entry.fullKey)
+
+		isNullable := false
+		isNumericField := false
+		for _, check := range entry.checks {
+			if check.IsNullable() {
+				isNullable = true
+			}
+			if check.IsNumeric() {
+				isNumericField = true
+			}
+		}
+
+		var fieldErrors []string
+		for _, check := range entry.checks {
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if check.IsNullable() {
+				continue
+			}
+			// Match PHP Validator::isNotNullIfMarkedAsNullable: Nullable skips
+			// non-implicit checks when value is nil; implicit checks always run.
+			if isNullable && isNilValue(value) && !check.IsImplicit() {
+				continue
+			}
+			// Match PHP Validator::presentOrRuleIsImplicit: non-implicit checks
+			// skip absent keys and whitespace-only strings, while present nil
+			// (without Nullable) and present empty collections are validated.
+			if !check.IsImplicit() && (!present || isWhitespaceString(value)) {
+				continue
 			}
 
-			var fieldErrors []string
-			for _, check := range rule.rules {
-				if err := ctx.Err(); err != nil {
-					return false, err
-				}
-				if check.IsNullable() {
-					continue
-				}
-				if isNullable && value == nil && check.kind != kindRequired && check.kind != kindPresent && check.kind != kindProhibited {
-					continue
-				}
-				if !check.IsImplicit() && isEmptyValue(value) {
-					continue
-				}
-
-				if defaultMsg, failedRuleName, ok := check.evaluate(ctx, fullKey, present, value, isNumericField); !ok {
-					msg := defaultMsg
-					if custom, exists := rule.messages[failedRuleName]; exists {
-						msg = strings.ReplaceAll(custom, ":attribute", fullKey)
-					} else if custom, exists := rule.messages[check.Name()]; exists {
-						msg = strings.ReplaceAll(custom, ":attribute", fullKey)
+			failures := check.evaluate(ctx, entry.fullKey, present, value, isNumericField)
+			if err := ctx.Err(); err != nil {
+				return false, err
+			}
+			if len(failures) > 0 {
+				for _, f := range failures {
+					msg := f.msg
+					if custom, exists := entry.messages[f.ruleName]; exists {
+						msg = strings.ReplaceAll(custom, ":attribute", entry.fullKey)
+					} else if custom, exists := entry.messages[check.Name()]; exists {
+						msg = strings.ReplaceAll(custom, ":attribute", entry.fullKey)
 					}
 					if !hasFailure {
 						firstMessage = msg
@@ -317,12 +415,21 @@ func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, g
 					}
 					fieldErrors = append(fieldErrors, msg)
 				}
-			}
-
-			if len(fieldErrors) > 0 {
-				v.errors[fullKey] = append(v.errors[fullKey], fieldErrors...)
+				// Stop evaluating remaining rules on this field after an
+				// implicit rule failure, matching PHP Laravel and Laravel for Go.
+				if check.IsImplicit() {
+					break
+				}
 			}
 		}
+
+		if len(fieldErrors) > 0 {
+			v.errors[entry.fullKey] = fieldErrors
+		}
+	}
+
+	if err := ctx.Err(); err != nil {
+		return false, err
 	}
 
 	if hasFailure {
@@ -351,6 +458,9 @@ func (v *Validator) shouldValidate(rule Rule) bool {
 // Security: unlike PHP's validate-config.blade.php view, FormatReport
 // intentionally omits raw config values so secrets (application keys, database
 // passwords, API tokens) are never written to terminal logs or CI output.
+// FormatReport prints the supplied error map keys and messages verbatim; callers
+// passing manually constructed maps must ensure those keys and messages do not
+// contain secrets.
 func FormatReport(errs map[string][]string) string {
 	if len(errs) == 0 {
 		return "Config validation passed!"
@@ -376,7 +486,8 @@ func FormatReport(errs map[string][]string) string {
 
 // lookupDotted resolves a dotted path (such as "app.maintenance.driver") inside
 // root, supporting flat dotted keys, nested maps, partial dotted keys, and
-// integer slice/array indices.
+// integer slice/array indices. Trailing or empty segments (such as "app.v.")
+// are looked up literally as empty keys rather than returning the parent node.
 func lookupDotted(root map[string]any, path string) (bool, any) {
 	if root == nil {
 		return false, nil
@@ -385,26 +496,23 @@ func lookupDotted(root map[string]any, path string) (bool, any) {
 		return true, val
 	}
 
+	parts := strings.Split(path, ".")
 	var current any = root
-	rest := path
-	for rest != "" {
-		// Check if the remaining suffix exists directly as a key in the current map.
-		if m, ok := current.(map[string]any); ok {
-			if val, exists := m[rest]; exists {
-				return true, val
+	for i := range parts {
+		if i > 0 {
+			if m, ok := current.(map[string]any); ok {
+				remaining := strings.Join(parts[i:], ".")
+				if val, exists := m[remaining]; exists {
+					return true, val
+				}
 			}
 		}
 
-		seg, after, hasDot := strings.Cut(rest, ".")
-		next, ok := lookupSegment(current, seg)
+		next, ok := lookupSegment(current, parts[i])
 		if !ok {
 			return false, nil
 		}
 		current = next
-		if !hasDot {
-			return true, current
-		}
-		rest = after
 	}
 
 	return true, current
@@ -456,7 +564,6 @@ func cloneErrors(src map[string][]string) map[string][]string {
 	return out
 }
 
-// cloneRuleSlice returns a deep clone of a rule slice.
 func cloneRuleSlice(src []Rule) []Rule {
 	out := make([]Rule, len(src))
 	for i, r := range src {

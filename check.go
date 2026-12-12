@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"math/big"
 	"net/netip"
 	"net/url"
 	"reflect"
@@ -16,6 +17,8 @@ import (
 	_ "time/tzdata" // Ensure IANA timezones validate on minimal hosts without system zoneinfo.
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/bowerbird-si/laravel-go-config-validator/internal/redact"
 )
 
 // CustomFunc validates a single configuration field. It receives the full
@@ -25,7 +28,8 @@ import (
 //
 // Security: custom functions must never embed raw configuration values in their
 // returned error. As defense in depth, [Validator] replaces any custom failure
-// message that contains a leaf of the field's value with a generic message.
+// message that contains a leaf or map key of the field's value with a generic
+// message.
 //
 // PHP equivalent: passing a Closure into Rule::rules([...]).
 type CustomFunc func(attribute string, value any) error
@@ -44,6 +48,11 @@ type CustomContextFunc func(ctx context.Context, attribute string, present bool,
 type NamedRuleError interface {
 	error
 	RuleName() string
+}
+
+type evalFailure struct {
+	msg      string
+	ruleName string
 }
 
 type checkKind uint8
@@ -145,7 +154,8 @@ func Required() Check {
 }
 
 // Nullable allows the field to be missing or nil. When the value is missing or
-// nil, subsequent non-implicit checks on the same [Rule] are skipped.
+// nil, subsequent non-implicit checks on the same [Rule] are skipped; implicit
+// checks still execute.
 //
 // PHP equivalent: "nullable".
 func Nullable() Check {
@@ -159,8 +169,9 @@ func String() Check {
 	return Check{name: "string", kind: kindString}
 }
 
-// Boolean requires the field value to be a boolean (true or false), 0, 1, "0",
-// or "1".
+// Boolean requires the field value to be a boolean (true or false), integer 0
+// or 1, or string "0" or "1". Floating-point values fail, matching PHP's strict
+// boolean check.
 //
 // PHP equivalent: "boolean".
 func Boolean() Check {
@@ -168,7 +179,8 @@ func Boolean() Check {
 }
 
 // Integer requires the field value to be an integer or a base-10 integer string
-// fitting in int64.
+// fitting in int64 (including optional leading "+" or "-", without leading
+// zeros on multi-digit integers).
 //
 // PHP equivalent: "integer".
 func Integer() Check {
@@ -191,7 +203,7 @@ func Array() Check {
 }
 
 // URL requires the field value to be a valid http, https, ftp, or ftps URL with
-// a non-empty host.
+// a non-empty host, valid percent-encoding, and optional port in 1..65535.
 //
 // PHP equivalent: "url".
 func URL() Check {
@@ -221,7 +233,8 @@ func NotIn(values ...string) Check {
 }
 
 // Min requires the field's numeric value, Unicode character length, or
-// collection length to be at least n. Non-finite bounds fail closed.
+// collection length to be at least n using exact rational comparison.
+// Non-finite bounds fail closed.
 //
 // PHP equivalent: "min:n".
 func Min(n float64) Check {
@@ -229,7 +242,8 @@ func Min(n float64) Check {
 }
 
 // Max requires the field's numeric value, Unicode character length, or
-// collection length to be at most n. Non-finite bounds fail closed.
+// collection length to be at most n using exact rational comparison.
+// Non-finite bounds fail closed.
 //
 // PHP equivalent: "max:n".
 func Max(n float64) Check {
@@ -237,8 +251,8 @@ func Max(n float64) Check {
 }
 
 // Between requires the field's numeric value, Unicode character length, or
-// collection length to lie between lo and hi, inclusive. Non-finite bounds fail
-// closed.
+// collection length to lie between lo and hi, inclusive, using exact rational
+// comparison. Non-finite bounds fail closed.
 //
 // PHP equivalent: "between:lo,hi".
 func Between(lo, hi float64) Check {
@@ -246,7 +260,7 @@ func Between(lo, hi float64) Check {
 }
 
 // Size requires the field's numeric value, Unicode character length, or
-// collection length to equal expected. Non-finite bounds fail closed.
+// collection length to equal expected exactly. Non-finite bounds fail closed.
 //
 // PHP equivalent: "size:n".
 func Size(expected float64) Check {
@@ -413,7 +427,7 @@ func CustomContextNumeric(name string, implicit bool, numeric bool, fn CustomCon
 // "in:local,production", or "between:1,65535".
 //
 // Returns a [*RuleSpecError] wrapping [ErrInvalidRuleSpec] when the rule name
-// is unsupported or its parameters are missing or invalid.
+// is unsupported or its parameters are missing, empty, or invalid.
 func ParseRule(spec string) (Check, error) {
 	trimmed := strings.TrimSpace(spec)
 	name, rawArgs, hasArgs := strings.Cut(trimmed, ":")
@@ -548,15 +562,17 @@ func parseListArg(rule, raw string, hasArgs bool) ([]string, error) {
 	if !hasArgs {
 		return nil, &RuleSpecError{Rule: rule, Reason: "missing argument list"}
 	}
-	var items []string
-	for part := range strings.SplitSeq(raw, ",") {
-		part = strings.TrimSpace(part)
-		if part != "" {
-			items = append(items, part)
-		}
-	}
-	if len(items) == 0 {
+	if strings.TrimSpace(raw) == "" {
 		return nil, &RuleSpecError{Rule: rule, Reason: "argument list must not be empty"}
+	}
+	parts := strings.Split(raw, ",")
+	items := make([]string, 0, len(parts))
+	for _, part := range parts {
+		part = strings.TrimSpace(part)
+		if part == "" {
+			return nil, &RuleSpecError{Rule: rule, Reason: "argument list contains an empty item"}
+		}
+		items = append(items, part)
 	}
 	return items, nil
 }
@@ -565,7 +581,11 @@ func parseFiniteFloat(rule, raw string, hasArgs bool) (float64, error) {
 	if !hasArgs {
 		return 0, &RuleSpecError{Rule: rule, Reason: "missing numeric argument"}
 	}
-	val, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" || strings.ContainsAny(trimmed, "_xXpP") {
+		return 0, &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
+	}
+	val, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil {
 		return 0, &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
 	}
@@ -575,112 +595,115 @@ func parseFiniteFloat(rule, raw string, hasArgs bool) (float64, error) {
 	return val, nil
 }
 
-// evaluate runs c against a single field. It returns ("", "", true) on pass or
-// (defaultMessage, failedRuleName, false) on failure. Built-in messages never
-// include raw configuration values, and custom rule messages are redacted if
-// they leak any leaf of value.
-func (c Check) evaluate(ctx context.Context, attribute string, present bool, value any, isNumericField bool) (string, string, bool) {
-	fail := func(msg string) (string, string, bool) {
-		return msg, c.name, false
+// evaluate runs c against a single field. It returns nil on pass or one or more
+// failures. Built-in messages never include raw configuration values, and
+// custom rule messages are redacted if they leak any leaf or map key of value.
+func (c Check) evaluate(ctx context.Context, attribute string, present bool, value any, isNumericField bool) []evalFailure {
+	fail := func(msg string) []evalFailure {
+		return []evalFailure{{msg: msg, ruleName: c.name}}
 	}
 
 	switch c.kind {
 	case kindNullable:
-		return "", "", true
+		return nil
 	case kindRequired:
 		if isEmptyValue(value) {
 			return fail(fmt.Sprintf("The %s field is required.", attribute))
 		}
-		return "", "", true
+		return nil
 	case kindPresent:
 		if !present {
 			return fail(fmt.Sprintf("The %s field must be present.", attribute))
 		}
-		return "", "", true
+		return nil
 	case kindFilled:
 		if present && isEmptyValue(value) {
 			return fail(fmt.Sprintf("The %s field must have a value.", attribute))
 		}
-		return "", "", true
+		return nil
 	case kindProhibited:
 		if !isEmptyValue(value) {
 			return fail(fmt.Sprintf("The %s field is prohibited.", attribute))
 		}
-		return "", "", true
+		return nil
 	case kindString:
 		if _, ok := asStringStrict(value); ok {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a string.", attribute))
 	case kindBoolean:
 		if isBooleanValue(value) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be true or false.", attribute))
 	case kindInteger:
 		if isIntegerValue(value) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be an integer.", attribute))
 	case kindNumeric:
-		if _, ok := parseNumericValue(value); ok {
-			return "", "", true
+		if _, ok := parseNumericRat(value); ok {
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a number.", attribute))
 	case kindArray:
 		if isArrayOrMapValue(value) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be an array.", attribute))
 	case kindURL:
 		if s, ok := asStringStrict(value); ok && isValidURL(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid URL.", attribute))
 	case kindEmail:
 		if s, ok := asStringStrict(value); ok && isValidEmail(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid email address.", attribute))
 	case kindIn:
 		if s, ok := scalarAsString(value); ok && slices.Contains(c.list, s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The selected %s is invalid.", attribute))
 	case kindNotIn:
 		if s, ok := scalarAsString(value); ok && slices.Contains(c.list, s) {
 			return fail(fmt.Sprintf("The selected %s is invalid.", attribute))
 		}
-		return "", "", true
+		return nil
 	case kindMin:
-		size, ok := measureValue(value, isNumericField)
-		if !ok || !isFinite(size) || !isFinite(c.numA) || size < c.numA {
+		size, ok := measureRat(value, isNumericField)
+		bound := finiteRat(c.numA)
+		if !ok || bound == nil || size.Cmp(bound) < 0 {
 			return fail(formatMinMessage(attribute, value, isNumericField, c.numA))
 		}
-		return "", "", true
+		return nil
 	case kindMax:
-		size, ok := measureValue(value, isNumericField)
-		if !ok || !isFinite(size) || !isFinite(c.numA) || size > c.numA {
+		size, ok := measureRat(value, isNumericField)
+		bound := finiteRat(c.numA)
+		if !ok || bound == nil || size.Cmp(bound) > 0 {
 			return fail(formatMaxMessage(attribute, value, isNumericField, c.numA))
 		}
-		return "", "", true
+		return nil
 	case kindBetween:
-		size, ok := measureValue(value, isNumericField)
-		if !ok || !isFinite(size) || !isFinite(c.numA) || !isFinite(c.numB) || size < c.numA || size > c.numB {
+		size, ok := measureRat(value, isNumericField)
+		lo, hi := finiteRat(c.numA), finiteRat(c.numB)
+		if !ok || lo == nil || hi == nil || size.Cmp(lo) < 0 || size.Cmp(hi) > 0 {
 			return fail(formatBetweenMessage(attribute, value, isNumericField, c.numA, c.numB))
 		}
-		return "", "", true
+		return nil
 	case kindSize:
-		size, ok := measureValue(value, isNumericField)
-		if !ok || !isFinite(size) || !isFinite(c.numA) || math.Abs(size-c.numA) > 1e-12 {
+		size, ok := measureRat(value, isNumericField)
+		expected := finiteRat(c.numA)
+		if !ok || expected == nil || size.Cmp(expected) != 0 {
 			return fail(formatSizeMessage(attribute, value, isNumericField, c.numA))
 		}
-		return "", "", true
+		return nil
 	case kindStartsWith:
 		if s, ok := asStringStrict(value); ok {
 			for _, p := range c.list {
 				if strings.HasPrefix(s, p) {
-					return "", "", true
+					return nil
 				}
 			}
 		}
@@ -689,59 +712,59 @@ func (c Check) evaluate(ctx context.Context, attribute string, present bool, val
 		if s, ok := asStringStrict(value); ok {
 			for _, sfx := range c.list {
 				if strings.HasSuffix(s, sfx) {
-					return "", "", true
+					return nil
 				}
 			}
 		}
 		return fail(fmt.Sprintf("The %s field must end with one of the following: %s.", attribute, strings.Join(c.list, ", ")))
 	case kindTimezone:
 		if s, ok := asStringStrict(value); ok && isValidTimezone(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid timezone.", attribute))
 	case kindIP:
 		if s, ok := asStringStrict(value); ok && isValidIP(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid IP address.", attribute))
 	case kindIPv4:
 		if s, ok := asStringStrict(value); ok && isValidIPv4(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid IPv4 address.", attribute))
 	case kindIPv6:
 		if s, ok := asStringStrict(value); ok && isValidIPv6(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid IPv6 address.", attribute))
 	case kindJSON:
 		if s, ok := asStringStrict(value); ok && json.Valid([]byte(s)) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid JSON string.", attribute))
 	case kindUUID:
 		if s, ok := asStringStrict(value); ok && isValidUUID(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be a valid UUID.", attribute))
 	case kindAlpha:
 		if s, ok := asStringStrict(value); ok && isAlphaString(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must only contain letters.", attribute))
 	case kindAlphaNum:
 		if s, ok := asStringStrict(value); ok && isAlphaNumString(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must only contain letters and numbers.", attribute))
 	case kindAlphaDash:
 		if s, ok := asStringStrict(value); ok && isAlphaDashString(s) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must only contain letters, numbers, dashes, and underscores.", attribute))
 	case kindAccepted:
 		if isAcceptedValue(value) {
-			return "", "", true
+			return nil
 		}
 		return fail(fmt.Sprintf("The %s field must be accepted.", attribute))
 	case kindCustom:
@@ -750,21 +773,44 @@ func (c Check) evaluate(ctx context.Context, attribute string, present bool, val
 		}
 		err := c.customFn(ctx, attribute, present, value)
 		if err == nil {
-			return "", "", true
+			return nil
 		}
-		ruleName := c.name
-		var named NamedRuleError
-		if errors.As(err, &named) && named.RuleName() != "" {
-			ruleName = named.RuleName()
-		}
-		msg := err.Error()
-		if containsAnyLeafValue(value, msg) {
-			return fmt.Sprintf("The %s field failed validation.", attribute), ruleName, false
-		}
-		return msg, ruleName, false
+		return c.extractCustomFailures(attribute, value, err)
 	default:
 		return fail(fmt.Sprintf("The %s field failed validation.", attribute))
 	}
+}
+
+func (c Check) extractCustomFailures(attribute string, value any, err error) []evalFailure {
+	if multi, ok := err.(interface{ Unwrap() []error }); ok {
+		subs := multi.Unwrap()
+		if len(subs) > 0 {
+			out := make([]evalFailure, 0, len(subs))
+			for _, sub := range subs {
+				if sub == nil {
+					continue
+				}
+				out = append(out, c.sanitizeCustomError(attribute, value, sub))
+			}
+			if len(out) > 0 {
+				return out
+			}
+		}
+	}
+	return []evalFailure{c.sanitizeCustomError(attribute, value, err)}
+}
+
+func (c Check) sanitizeCustomError(attribute string, value any, err error) evalFailure {
+	ruleName := c.name
+	var named NamedRuleError
+	if errors.As(err, &named) && named.RuleName() != "" {
+		ruleName = named.RuleName()
+	}
+	msg := err.Error()
+	if redact.ContainsLeaf(value, msg) {
+		msg = fmt.Sprintf("The %s field failed validation.", attribute)
+	}
+	return evalFailure{msg: msg, ruleName: ruleName}
 }
 
 func formatMinMessage(attribute string, value any, isNumericField bool, min float64) string {
@@ -820,6 +866,30 @@ func fmtNum(n float64) string {
 
 func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
+}
+
+func finiteRat(v float64) *big.Rat {
+	if !isFinite(v) {
+		return nil
+	}
+	return new(big.Rat).SetFloat64(v)
+}
+
+func isNilValue(value any) bool {
+	if value == nil {
+		return true
+	}
+	rv := reflect.ValueOf(value)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface:
+		return rv.IsNil()
+	}
+	return false
+}
+
+func isWhitespaceString(value any) bool {
+	s, ok := asStringStrict(value)
+	return ok && strings.TrimSpace(s) == ""
 }
 
 func isEmptyValue(value any) bool {
@@ -894,10 +964,10 @@ func isBooleanValue(value any) bool {
 		return v == 0 || v == 1
 	case uint64:
 		return v == 0 || v == 1
-	case float32:
-		return v == 0 || v == 1
-	case float64:
-		return v == 0 || v == 1
+	case float32, float64:
+		// PHP validateBoolean uses strict in_array($value, [true, false, 0, 1, '0', '1'], true),
+		// which rejects floats such as 1.0 and 0.0.
+		return false
 	case json.Number:
 		return v == "0" || v == "1"
 	case string:
@@ -910,6 +980,12 @@ func isBooleanValue(value any) bool {
 	case reflect.String:
 		s := rv.String()
 		return s == "0" || s == "1"
+	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64:
+		n := rv.Int()
+		return n == 0 || n == 1
+	case reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64:
+		n := rv.Uint()
+		return n == 0 || n == 1
 	}
 	return false
 }
@@ -948,91 +1024,100 @@ func isBase10IntString(s string) bool {
 	if s == "" {
 		return false
 	}
-	// Reject leading zeros on multi-digit integers (e.g. "042", "-042") matching
-	// PHP's FILTER_VALIDATE_INT and Laravel's integer rule.
+	// Match PHP's filter_var($value, FILTER_VALIDATE_INT): accepts optional '+'
+	// or '-' sign (e.g. "+42", "-0"), rejects leading zeros on multi-digit
+	// integers (e.g. "042", "+042", "-042").
 	digits := s
 	if digits[0] == '-' || digits[0] == '+' {
-		if digits[0] == '+' {
-			return false
-		}
 		digits = digits[1:]
 	}
 	if len(digits) == 0 || (len(digits) > 1 && digits[0] == '0') {
 		return false
 	}
+	for i := range len(digits) {
+		if digits[i] < '0' || digits[i] > '9' {
+			return false
+		}
+	}
 	_, err := strconv.ParseInt(s, 10, 64)
 	return err == nil
 }
 
-func parseNumericValue(value any) (float64, bool) {
+func parseNumericRat(value any) (*big.Rat, bool) {
 	if value == nil {
-		return 0, false
+		return nil, false
 	}
 	switch v := value.(type) {
 	case int:
-		return float64(v), true
+		return new(big.Rat).SetInt64(int64(v)), true
 	case int8:
-		return float64(v), true
+		return new(big.Rat).SetInt64(int64(v)), true
 	case int16:
-		return float64(v), true
+		return new(big.Rat).SetInt64(int64(v)), true
 	case int32:
-		return float64(v), true
+		return new(big.Rat).SetInt64(int64(v)), true
 	case int64:
-		return float64(v), true
+		return new(big.Rat).SetInt64(v), true
 	case uint:
-		return float64(v), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(v))), true
 	case uint8:
-		return float64(v), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(v))), true
 	case uint16:
-		return float64(v), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(v))), true
 	case uint32:
-		return float64(v), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(uint64(v))), true
 	case uint64:
-		return float64(v), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(v)), true
 	case float32:
-		f := float64(v)
-		return f, isFinite(f)
+		r := finiteRat(float64(v))
+		return r, r != nil
 	case float64:
-		return v, isFinite(v)
+		r := finiteRat(v)
+		return r, r != nil
 	case json.Number:
-		return parseStrictFiniteFloatString(v.String())
+		return parseStrictRatString(v.String())
 	case string:
-		return parseStrictFiniteFloatString(v)
+		return parseStrictRatString(v)
 	}
 	rv := reflect.ValueOf(value)
 	switch {
 	case rv.CanInt():
-		return float64(rv.Int()), true
+		return new(big.Rat).SetInt64(rv.Int()), true
 	case rv.CanUint():
-		return float64(rv.Uint()), true
+		return new(big.Rat).SetInt(new(big.Int).SetUint64(rv.Uint())), true
 	case rv.CanFloat():
-		f := rv.Float()
-		return f, isFinite(f)
+		r := finiteRat(rv.Float())
+		return r, r != nil
 	case rv.Kind() == reflect.String:
-		return parseStrictFiniteFloatString(rv.String())
+		return parseStrictRatString(rv.String())
 	}
-	return 0, false
+	return nil, false
 }
 
-func parseStrictFiniteFloatString(s string) (float64, bool) {
+func parseStrictRatString(s string) (*big.Rat, bool) {
 	trimmed := strings.TrimSpace(s)
-	if trimmed == "" || strings.ContainsAny(trimmed, "_xXpP") {
-		return 0, false
+	if trimmed == "" || strings.ContainsAny(trimmed, "/_xXpP") {
+		return nil, false
 	}
-	f, err := strconv.ParseFloat(trimmed, 64)
-	if err != nil || !isFinite(f) {
-		return 0, false
+	if f, err := strconv.ParseFloat(trimmed, 64); err != nil || !isFinite(f) {
+		return nil, false
 	}
-	return f, true
+	r, ok := new(big.Rat).SetString(trimmed)
+	if !ok {
+		return nil, false
+	}
+	return r, true
 }
 
 func isArrayOrMapValue(value any) bool {
 	if value == nil {
 		return false
 	}
-	switch value.(type) {
-	case []any, map[string]any:
-		return true
+	switch v := value.(type) {
+	case []any:
+		return v != nil
+	case map[string]any:
+		return v != nil
 	}
 	rv := reflect.ValueOf(value)
 	switch rv.Kind() {
@@ -1107,44 +1192,118 @@ func scalarAsString(value any) (string, bool) {
 	return "", false
 }
 
-func measureValue(value any, isNumericField bool) (float64, bool) {
+func measureRat(value any, isNumericField bool) (*big.Rat, bool) {
 	if value == nil {
-		return 0, false
+		return nil, false
 	}
 	if s, ok := asStringStrict(value); ok {
 		if isNumericField {
-			return parseStrictFiniteFloatString(s)
+			return parseStrictRatString(s)
 		}
-		return float64(utf8.RuneCountInString(s)), true
+		return new(big.Rat).SetInt64(int64(utf8.RuneCountInString(s))), true
 	}
-	if f, ok := parseNumericValue(value); ok {
-		return f, true
+	if r, ok := parseNumericRat(value); ok {
+		return r, true
 	}
 	if isArrayOrMapValue(value) {
-		return float64(reflect.ValueOf(value).Len()), true
+		return new(big.Rat).SetInt64(int64(reflect.ValueOf(value).Len())), true
 	}
-	return 0, false
+	return nil, false
+}
+
+func isHexByte(b byte) bool {
+	return (b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')
+}
+
+func hasValidPercentEscapes(s string) bool {
+	for i := range len(s) {
+		if s[i] == '%' {
+			if i+2 >= len(s) || !isHexByte(s[i+1]) || !isHexByte(s[i+2]) {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 func isValidURL(s string) bool {
-	if s == "" || strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
+	if s == "" || !hasValidPercentEscapes(s) {
 		return false
 	}
-	u, err := url.ParseRequestURI(s)
-	if err != nil {
+	if strings.ContainsFunc(s, func(r rune) bool {
+		if unicode.IsControl(r) || unicode.IsSpace(r) {
+			return true
+		}
+		if r < utf8.RuneSelf {
+			return !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || strings.ContainsRune("!$&'()*+,-./:;=?@_~%#[]", r))
+		}
+		return false
+	}) {
 		return false
 	}
-	switch strings.ToLower(u.Scheme) {
+	scheme, rest, ok := strings.Cut(s, "://")
+	if !ok {
+		return false
+	}
+	switch strings.ToLower(scheme) {
 	case "http", "https", "ftp", "ftps":
 	default:
 		return false
 	}
-	if u.Host == "" || u.Hostname() == "" {
+	authority, _, _ := strings.Cut(rest, "/")
+	authority, _, _ = strings.Cut(authority, "?")
+	authority, _, _ = strings.Cut(authority, "#")
+	if authority == "" {
+		return false
+	}
+
+	u, err := url.Parse(s)
+	if err != nil || u.Host == "" {
 		return false
 	}
 	if port := u.Port(); port != "" {
 		p, err := strconv.Atoi(port)
 		if err != nil || p < 1 || p > 65535 {
+			return false
+		}
+	}
+	return isValidURLHost(u.Hostname(), strings.HasPrefix(u.Host, "["))
+}
+
+func isValidURLHost(host string, bracketed bool) bool {
+	if host == "" || len(host) > 253 {
+		return false
+	}
+	if bracketed {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is6() && addr.Zone() == ""
+	}
+	labels := strings.Split(host, ".")
+	if last := labels[len(labels)-1]; last != "" && strings.Trim(last, "0123456789") == "" {
+		addr, err := netip.ParseAddr(host)
+		return err == nil && addr.Is4() && addr.Zone() == ""
+	}
+	for _, label := range labels {
+		if !isValidDNSLabel(label) {
+			return false
+		}
+	}
+	return true
+}
+
+func isValidDNSLabel(label string) bool {
+	if len(label) == 0 || len(label) > 63 {
+		return false
+	}
+	if label[0] == '-' || label[len(label)-1] == '-' {
+		return false
+	}
+	for _, r := range label {
+		if r < utf8.RuneSelf {
+			if !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || r == '-') {
+				return false
+			}
+		} else if !unicode.IsLetter(r) && !unicode.IsDigit(r) && !unicode.IsMark(r) {
 			return false
 		}
 	}
@@ -1158,20 +1317,72 @@ func isValidEmail(s string) bool {
 	if strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {
 		return false
 	}
-	local, domain, ok := strings.Cut(s, "@")
-	if !ok || strings.Contains(domain, "@") {
+	at := strings.LastIndexByte(s, '@')
+	if at <= 0 || at == len(s)-1 {
 		return false
 	}
-	if len(local) == 0 || len(local) > 64 || len(domain) == 0 {
+	local, domain := s[:at], s[at+1:]
+	if len(local) == 0 || len(local) > 64 || len(domain) == 0 || len(domain) > 253 {
 		return false
 	}
-	if strings.HasPrefix(local, ".") || strings.HasSuffix(local, ".") || strings.Contains(local, "..") {
-		return false
+
+	if len(local) >= 2 && local[0] == '"' && local[len(local)-1] == '"' {
+		if !isValidQuotedLocal(local[1 : len(local)-1]) {
+			return false
+		}
+	} else {
+		if !isValidDotAtomLocal(local) {
+			return false
+		}
 	}
-	if !strings.Contains(domain, ".") || strings.HasPrefix(domain, ".") || strings.HasSuffix(domain, ".") || strings.Contains(domain, "..") {
-		return false
+
+	return isValidEmailDomain(domain)
+}
+
+func isValidDotAtomLocal(local string) bool {
+	for atom := range strings.SplitSeq(local, ".") {
+		if atom == "" {
+			return false
+		}
+		for _, r := range atom {
+			if r < utf8.RuneSelf {
+				if !(('a' <= r && r <= 'z') || ('A' <= r && r <= 'Z') || ('0' <= r && r <= '9') || strings.ContainsRune("!#$%&'*+-/=?^_`{|}~", r)) {
+					return false
+				}
+			}
+		}
 	}
 	return true
+}
+
+func isValidQuotedLocal(inner string) bool {
+	for i := 0; i < len(inner); i++ {
+		switch inner[i] {
+		case '\\':
+			i++
+			if i == len(inner) {
+				return false
+			}
+		case '"':
+			return false
+		}
+	}
+	return true
+}
+
+func isValidEmailDomain(domain string) bool {
+	labels := strings.Split(domain, ".")
+	if len(labels) < 2 {
+		return false
+	}
+	for _, label := range labels {
+		if !isValidDNSLabel(label) {
+			return false
+		}
+	}
+	// Reject all-numeric TLD labels (e.g. "user@127.0.0.1" without brackets).
+	tld := labels[len(labels)-1]
+	return strings.Trim(tld, "0123456789") != ""
 }
 
 func isValidTimezone(s string) bool {
@@ -1209,7 +1420,7 @@ func isValidUUID(s string) bool {
 				return false
 			}
 		default:
-			if !((b >= '0' && b <= '9') || (b >= 'a' && b <= 'f') || (b >= 'A' && b <= 'F')) {
+			if !isHexByte(b) {
 				return false
 			}
 		}
@@ -1280,131 +1491,10 @@ func isAcceptedValue(value any) bool {
 		return v == 1
 	case uint64:
 		return v == 1
-	case float32:
-		return v == 1
-	case float64:
-		return v == 1
 	case json.Number:
 		return v == "1"
 	case string:
 		return v == "yes" || v == "on" || v == "1" || v == "true"
-	}
-	return false
-}
-
-const maxLeafWalkDepth = 32
-
-// containsAnyLeafValue reports whether haystack embeds any raw leaf of value,
-// preventing leaky custom rules from exposing configuration secrets.
-func containsAnyLeafValue(value any, haystack string) bool {
-	return containsAnyLeafValueDepth(value, haystack, 0)
-}
-
-func containsAnyLeafValueDepth(value any, haystack string, depth int) bool {
-	if haystack == "" || depth > maxLeafWalkDepth {
-		return false
-	}
-	if value == nil {
-		return strings.Contains(haystack, "null") || strings.Contains(haystack, "<nil>")
-	}
-	switch v := value.(type) {
-	case string:
-		if v != "" && strings.Contains(haystack, v) {
-			return true
-		}
-		trimmed := strings.TrimSpace(v)
-		return trimmed != "" && strings.Contains(haystack, trimmed)
-	case []byte:
-		s := string(v)
-		if s != "" && strings.Contains(haystack, s) {
-			return true
-		}
-		trimmed := strings.TrimSpace(s)
-		return trimmed != "" && strings.Contains(haystack, trimmed)
-	case json.Number:
-		s := v.String()
-		return s != "" && strings.Contains(haystack, s)
-	case bool:
-		return strings.Contains(haystack, strconv.FormatBool(v))
-	case int, int8, int16, int32, int64, uint, uint8, uint16, uint32, uint64, float32, float64:
-		if s, ok := scalarAsString(v); ok && s != "" {
-			return strings.Contains(haystack, s)
-		}
-		return false
-	case []any:
-		for _, item := range v {
-			if containsAnyLeafValueDepth(item, haystack, depth+1) {
-				return true
-			}
-		}
-		return false
-	case map[string]any:
-		for _, elem := range v {
-			if containsAnyLeafValueDepth(elem, haystack, depth+1) {
-				return true
-			}
-		}
-		return false
-	}
-	if stringer, ok := value.(fmt.Stringer); ok {
-		s := stringer.String()
-		if s != "" && strings.Contains(haystack, s) {
-			return true
-		}
-	}
-	rv := reflect.ValueOf(value)
-	switch rv.Kind() {
-	case reflect.String:
-		s := rv.String()
-		if s != "" && strings.Contains(haystack, s) {
-			return true
-		}
-		trimmed := strings.TrimSpace(s)
-		return trimmed != "" && strings.Contains(haystack, trimmed)
-	case reflect.Bool:
-		return strings.Contains(haystack, strconv.FormatBool(rv.Bool()))
-	case reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64,
-		reflect.Float32, reflect.Float64:
-		if s, ok := scalarAsString(value); ok && s != "" {
-			return strings.Contains(haystack, s)
-		}
-		return false
-	case reflect.Slice, reflect.Array:
-		if rv.Type().Elem().Kind() == reflect.Uint8 && rv.Kind() == reflect.Slice {
-			s := string(rv.Bytes())
-			return s != "" && strings.Contains(haystack, s)
-		}
-		for i := range rv.Len() {
-			if containsAnyLeafValueDepth(rv.Index(i).Interface(), haystack, depth+1) {
-				return true
-			}
-		}
-		return false
-	case reflect.Map:
-		iter := rv.MapRange()
-		for iter.Next() {
-			if containsAnyLeafValueDepth(iter.Value().Interface(), haystack, depth+1) {
-				return true
-			}
-		}
-		return false
-	case reflect.Struct:
-		for i := range rv.NumField() {
-			field := rv.Field(i)
-			if !field.CanInterface() {
-				continue
-			}
-			if containsAnyLeafValueDepth(field.Interface(), haystack, depth+1) {
-				return true
-			}
-		}
-		return false
-	case reflect.Pointer, reflect.Interface:
-		if rv.IsNil() {
-			return strings.Contains(haystack, "null") || strings.Contains(haystack, "<nil>")
-		}
-		return containsAnyLeafValueDepth(rv.Elem().Interface(), haystack, depth+1)
 	}
 	return false
 }

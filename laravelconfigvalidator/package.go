@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"reflect"
 	"slices"
 
 	laravel "go.laravel.com"
@@ -67,9 +68,9 @@ func WithSection(section string, extractor SectionExtractor) Option {
 // WithTypedSection registers a typed configuration section extractor whose
 // struct value is converted to a JSON-backed map for rule evaluation.
 //
-// Security: if the returned struct fails JSON serialization, validation fails
-// with [*configvalidator.SerializationError] naming only section, never
-// forwarding underlying marshaler errors.
+// Security: if extract returns a nil pointer or fails JSON serialization,
+// validation fails with [*configvalidator.SerializationError] naming only
+// section, never forwarding underlying marshaler errors.
 func WithTypedSection[T any](section string, extract func(cfg *config.Config, env *config.Env) (T, error)) Option {
 	return WithSection(section, func(cfg *config.Config, env *config.Env) (map[string]any, error) {
 		if extract == nil {
@@ -79,6 +80,9 @@ func WithTypedSection[T any](section string, extract func(cfg *config.Config, en
 		if err != nil {
 			return nil, err
 		}
+		if isNilTypedValue(val) {
+			return nil, &configvalidator.SerializationError{Section: section}
+		}
 		raw, err := json.Marshal(val)
 		if err != nil {
 			return nil, &configvalidator.SerializationError{Section: section}
@@ -86,25 +90,36 @@ func WithTypedSection[T any](section string, extract func(cfg *config.Config, en
 		dec := json.NewDecoder(bytes.NewReader(raw))
 		dec.UseNumber()
 		var decoded map[string]any
-		if err := dec.Decode(&decoded); err != nil {
+		if err := dec.Decode(&decoded); err != nil || decoded == nil {
 			return nil, &configvalidator.SerializationError{Section: section}
-		}
-		if decoded == nil {
-			decoded = map[string]any{}
 		}
 		return decoded, nil
 	})
 }
 
+func isNilTypedValue(v any) bool {
+	if v == nil {
+		return true
+	}
+	rv := reflect.ValueOf(v)
+	switch rv.Kind() {
+	case reflect.Pointer, reflect.Interface, reflect.Map, reflect.Slice, reflect.Func, reflect.Chan:
+		return rv.IsNil()
+	}
+	return false
+}
+
 // WithExtraValues overlays static key/value entries onto section in the config
-// snapshot. This is useful for custom keys or deterministic tests.
+// snapshot. Nested maps and slices are deep-cloned at registration and on each
+// validation run so later caller mutations or callbacks cannot alter registered
+// values or race across runs.
 func WithExtraValues(section string, values map[string]any) Option {
-	copied := maps.Clone(values)
+	copied := deepCloneMap(values)
 	return func(c *packageConfig) {
 		if c.extraValues[section] == nil {
 			c.extraValues[section] = make(map[string]any, len(copied))
 		}
-		maps.Copy(c.extraValues[section], copied)
+		maps.Copy(c.extraValues[section], deepCloneMap(copied))
 	}
 }
 
@@ -163,6 +178,9 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	if p == nil {
 		return errors.New("laravelconfigvalidator: package is nil: create it with New")
 	}
+	if app == nil {
+		return errors.New("laravelconfigvalidator: registrar is nil")
+	}
 
 	pc := packageConfig{
 		rulesets:    make(map[string][]configvalidator.Rule),
@@ -185,19 +203,21 @@ func (p *Package) Register(app *laravel.Registrar) error {
 	}
 
 	svc := &Service{
-		cfg:            cfg,
-		env:            app.Env(),
-		environment:    envName,
-		rulesets:       pc.rulesets,
-		extractors:     pc.extractors,
-		extraValues:    pc.extraValues,
-		validateOnBoot: pc.validateOnBoot,
+		state: &serviceState{
+			cfg:            cfg,
+			env:            app.Env(),
+			environment:    envName,
+			rulesets:       pc.rulesets,
+			extractors:     pc.extractors,
+			extraValues:    pc.extraValues,
+			validateOnBoot: pc.validateOnBoot,
+		},
 	}
 
 	app.Services(svc)
 	app.Commands(&ValidateCommand{})
 
-	if svc.validateOnBoot {
+	if svc.state.validateOnBoot {
 		if err := svc.Validate(context.Background()); err != nil {
 			return fmt.Errorf("laravelconfigvalidator: %w", err)
 		}

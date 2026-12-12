@@ -24,8 +24,13 @@ Diagnose and fix common configuration validation errors, missing ruleset failure
 
 ## `failed to serialize configuration section`
 
-- **Cause:** `Validator.ValidateStruct` or `WithTypedSection` received a `nil` pointer or a value that failed JSON marshaling (`errors.Is(err, configvalidator.ErrSerialization)`).
+- **Cause:** `Validator.ValidateStruct`, `laravelconfigvalidator.ValidateStruct`, or `WithTypedSection` received a `nil` value / typed `nil` pointer or a value that failed JSON marshaling (`errors.Is(err, configvalidator.ErrSerialization)`).
 - **Fix:** Pass a non-nil struct whose exported fields marshal cleanly to JSON. The underlying JSON error is intentionally omitted to prevent custom marshalers from leaking secret values.
+
+## `failed to extract configuration section`
+
+- **Cause:** A custom `SectionExtractor` returned an error (`errors.Is(err, laravelconfigvalidator.ErrSectionExtraction)`).
+- **Fix:** Check the extractor registered with `WithSection` for that section. Raw extractor errors are intentionally not forwarded so secret environment values cannot leak into boot or CLI output.
 
 ## `GOARCH=386` build failure in `laravelconfigvalidator`
 
