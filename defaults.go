@@ -36,7 +36,7 @@ func DefaultCacheRules() []Rule {
 // PHP equivalent: stubs/config-validation/laravel-*/database.php.
 func DefaultDatabaseRules() []Rule {
 	return []Rule{
-		Make("default").Rules(Required(), String()),
+		Make("default").Rules(Nullable(), String()),
 		Make("connections").Rules(Array()),
 	}
 }
