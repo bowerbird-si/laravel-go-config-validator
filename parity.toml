@@ -23,98 +23,115 @@ verified = 2026-12-12
 [[ability]]
 id = "rule.make"
 upstream = "Rule::make($fieldName)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRuleBuilderChainingAndGetters", "testdata/conformance/config_validator.json#rule-builder-chaining-and-getters"]
 
 [[ability]]
 id = "rule.rules"
 upstream = "Rule::rules(array $rules)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRuleBuilderChainingAndGetters", "testdata/conformance/config_validator.json#rule-builder-chaining-and-getters"]
 
 [[ability]]
 id = "rule.messages"
 upstream = "Rule::messages(array $messages)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineCustomMessages", "testdata/conformance/config_validator.json#run-inline-custom-messages"]
 
 [[ability]]
 id = "rule.environments"
 upstream = "Rule::environments(array $environments)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineEnvFilterSkipsNonMatching", "testdata/conformance/config_validator.json#run-inline-env-filter-skips-non-matching"]
 
 [[ability]]
 id = "rule.env-constants"
 upstream = "Rule::ENV_PRODUCTION, Rule::ENV_LOCAL, Rule::ENV_TESTING"
-status = "planned"
+status = "covered"
 core = false
+tests = ["conformance_test.go::TestConformanceRuleBuilderChainingAndGetters", "testdata/conformance/config_validator.json#rule-builder-chaining-and-getters"]
 
 [[ability]]
 id = "rule.getters"
 upstream = "Rule::getFieldName(), getRules(), getMessages(), getEnvironments()"
-status = "planned"
+status = "covered"
 core = false
+tests = ["conformance_test.go::TestConformanceRuleBuilderChainingAndGetters", "testdata/conformance/config_validator.json#rule-builder-chaining-and-getters"]
 
 [[ability]]
 id = "validator.run-inline"
 upstream = "ConfigValidator::runInline(array $ruleGroups)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineValidBasic", "testdata/conformance/config_validator.json#run-inline-valid-basic"]
 
 [[ability]]
 id = "validator.run"
 upstream = "ConfigValidator::run(array $configFiles, ?string $validationFolderPath)"
-status = "planned"
+status = "diverged"
 core = true
+reason = "Go rulesets are registered in Go code via Validator.RegisterRuleset or laravelconfigvalidator.WithRuleset rather than dynamically requiring PHP files from config-validation/*.php; section filtering by name is preserved."
+tests = ["conformance_test.go::TestConformanceRunRegisteredRulesetsAndMissingErrors"]
 
 [[ability]]
 id = "validator.throw-on-failure"
 upstream = "ConfigValidator::throwExceptionOnFailure(bool)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineInvalidThrowsFirstError", "conformance_test.go::TestConformanceRunInlineInvalidNoThrowCollectsErrors", "testdata/conformance/config_validator.json#run-inline-invalid-throws-first-error"]
 
 [[ability]]
 id = "validator.errors"
 upstream = "ConfigValidator::errors()"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineInvalidNoThrowCollectsErrors", "testdata/conformance/config_validator.json#run-inline-invalid-no-throw-collects-errors"]
 
 [[ability]]
 id = "validator.preserve-key-names"
 upstream = "Preserves dotted config key names in validation error messages"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlinePreservesDottedKeyNames", "testdata/conformance/config_validator.json#run-inline-preserves-dotted-key-names"]
 
 [[ability]]
 id = "validator.environment-filtering"
 upstream = "Skips rules whose environments list excludes the current app environment"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineEnvFilterAppliesMatching", "testdata/conformance/config_validator.json#run-inline-env-filter-applies-matching"]
 
 [[ability]]
 id = "validator.nested-keys"
 upstream = "Validates nested dotted config keys (e.g. maintenance.driver, from.address)"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineArrayAndTimezoneAndEmail", "testdata/conformance/config_validator.json#run-inline-array-and-timezone-and-email"]
 
 [[ability]]
 id = "validator.custom-messages"
 upstream = "Applies custom per-rule error messages for a config field"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineCustomMessages", "testdata/conformance/config_validator.json#run-inline-custom-messages"]
 
 [[ability]]
 id = "validator.custom-closure-rule"
 upstream = "Supports custom closure validation rules"
-status = "planned"
+status = "covered"
 core = true
+tests = ["conformance_test.go::TestConformanceRunInlineCustomClosureRule", "testdata/conformance/config_validator.json#run-inline-custom-closure-rule"]
 
 [[ability]]
 id = "validator.errors-missing-ruleset"
 upstream = "NoValidationFilesFoundException / DirectoryNotFoundException"
-status = "planned"
+status = "covered"
 core = false
+tests = ["conformance_test.go::TestConformanceRunRegisteredRulesetsAndMissingErrors"]
 
 [[ability]]
 id = "command.config-validate"

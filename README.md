@@ -26,10 +26,33 @@ import (
 	"github.com/bowerbird-si/laravel-go-config-validator"
 )
 
-// The quick start: the README shows this example, and CI runs it.
 func Example() {
-	fmt.Println(configvalidator.Version != "")
-	// Output: true
+	cfg := map[string]any{
+		"app": map[string]any{
+			"name":  "Example App",
+			"url":   "https://example.com",
+			"debug": false,
+		},
+	}
+
+	validator := configvalidator.New(configvalidator.EnvProduction).
+		RegisterRuleset("app", []configvalidator.Rule{
+			configvalidator.Make("name").Rules(configvalidator.Required(), configvalidator.String()),
+			configvalidator.Make("url").Rules(configvalidator.Required(), configvalidator.URL()),
+			configvalidator.Make("debug").
+				Rules(configvalidator.Required(), configvalidator.Boolean()).
+				Environments(configvalidator.EnvProduction),
+		})
+
+	passed, err := validator.Run(cfg)
+	if err != nil {
+		fmt.Println(err)
+		return
+	}
+	if passed {
+		fmt.Println(configvalidator.FormatReport(validator.Errors()))
+	}
+	// Output: Config validation passed!
 }
 ```
 
@@ -42,7 +65,7 @@ Follows [ashallendesign/laravel-config-validator](https://github.com/ash-jc-alle
 
 | Parity level | Abilities | Covered | Diverged | Planned | PHP fixtures | Last verified |
 | --- | --- | --- | --- | --- | --- | --- |
-| partial | 21 | 0 | 0 | 21 | 16 | 2026-12-12 |
+| partial | 21 | 15 | 1 | 5 | 16 | 2026-12-12 |
 
 Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/laravel-go-config-validator/blob/main/parity.toml), with the tests that cover it or the reason it differs.
 <!-- /kit:parity -->
@@ -64,7 +87,7 @@ See the [guide](https://github.com/bowerbird-si/laravel-go-config-validator/blob
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->
-2 tests · 16 PHP fixtures (counted by `kit readme`)
+25 tests · 16 PHP fixtures (counted by `kit readme`)
 <!-- /kit:counts -->
 
 <!-- kit:related -->
