@@ -300,7 +300,7 @@ func (s *Service) buildSnapshot(sections []string) (map[string]any, error) {
 			if err != nil {
 				var serErr *configvalidator.SerializationError
 				if errors.As(err, &serErr) {
-					return nil, serErr
+					return nil, &configvalidator.SerializationError{Section: section}
 				}
 				return nil, &SectionExtractionError{Section: section}
 			}
@@ -327,28 +327,45 @@ func deepCloneMap(src map[string]any) map[string]any {
 	if src == nil {
 		return nil
 	}
+	visiting := make(map[uintptr]bool)
+	return deepCloneMapVisiting(src, visiting)
+}
+
+func deepCloneMapVisiting(src map[string]any, visiting map[uintptr]bool) map[string]any {
+	ptr := reflect.ValueOf(src).Pointer()
+	if ptr != 0 {
+		if visiting[ptr] {
+			return map[string]any{}
+		}
+		visiting[ptr] = true
+		defer delete(visiting, ptr)
+	}
 	out := make(map[string]any, len(src))
 	for k, v := range src {
-		out[k] = deepCloneValue(v, 0)
+		out[k] = deepCloneValue(v, visiting)
 	}
 	return out
 }
 
-func deepCloneValue(v any, depth int) any {
-	if v == nil || depth > 32 {
-		return v
+func deepCloneValue(v any, visiting map[uintptr]bool) any {
+	if v == nil {
+		return nil
 	}
 	switch x := v.(type) {
 	case map[string]any:
-		out := make(map[string]any, len(x))
-		for k, val := range x {
-			out[k] = deepCloneValue(val, depth+1)
-		}
-		return out
+		return deepCloneMapVisiting(x, visiting)
 	case []any:
+		ptr := reflect.ValueOf(x).Pointer()
+		if ptr != 0 && len(x) > 0 {
+			if visiting[ptr] {
+				return []any{}
+			}
+			visiting[ptr] = true
+			defer delete(visiting, ptr)
+		}
 		out := make([]any, len(x))
 		for i, elem := range x {
-			out[i] = deepCloneValue(elem, depth+1)
+			out[i] = deepCloneValue(elem, visiting)
 		}
 		return out
 	case []string:
@@ -364,10 +381,18 @@ func deepCloneValue(v any, depth int) any {
 		if rv.IsNil() {
 			return v
 		}
+		ptr := rv.Pointer()
+		if ptr != 0 {
+			if visiting[ptr] {
+				return reflect.MakeMap(rv.Type()).Interface()
+			}
+			visiting[ptr] = true
+			defer delete(visiting, ptr)
+		}
 		cloned := reflect.MakeMapWithSize(rv.Type(), rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
-			val := deepCloneValue(iter.Value().Interface(), depth+1)
+			val := deepCloneValue(iter.Value().Interface(), visiting)
 			if val == nil {
 				cloned.SetMapIndex(iter.Key(), reflect.Zero(rv.Type().Elem()))
 			} else {
@@ -379,9 +404,17 @@ func deepCloneValue(v any, depth int) any {
 		if rv.IsNil() {
 			return v
 		}
+		ptr := rv.Pointer()
+		if ptr != 0 && rv.Len() > 0 {
+			if visiting[ptr] {
+				return reflect.MakeSlice(rv.Type(), 0, 0).Interface()
+			}
+			visiting[ptr] = true
+			defer delete(visiting, ptr)
+		}
 		cloned := reflect.MakeSlice(rv.Type(), rv.Len(), rv.Len())
 		for i := range rv.Len() {
-			val := deepCloneValue(rv.Index(i).Interface(), depth+1)
+			val := deepCloneValue(rv.Index(i).Interface(), visiting)
 			if val != nil {
 				cloned.Index(i).Set(reflect.ValueOf(val))
 			}

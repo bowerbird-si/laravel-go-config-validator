@@ -368,12 +368,16 @@ func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, g
 
 		isNullable := false
 		isNumericField := false
+		hasBail := false
 		for _, check := range entry.checks {
 			if check.IsNullable() {
 				isNullable = true
 			}
 			if check.IsNumeric() {
 				isNumericField = true
+			}
+			if check.IsBail() {
+				hasBail = true
 			}
 		}
 
@@ -382,7 +386,7 @@ func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, g
 			if err := ctx.Err(); err != nil {
 				return false, err
 			}
-			if check.IsNullable() {
+			if check.IsNullable() || check.IsBail() {
 				continue
 			}
 			// Match PHP Validator::isNotNullIfMarkedAsNullable: Nullable skips
@@ -415,9 +419,10 @@ func (v *Validator) evaluateGroups(ctx context.Context, config map[string]any, g
 					}
 					fieldErrors = append(fieldErrors, msg)
 				}
-				// Stop evaluating remaining rules on this field after an
-				// implicit rule failure, matching PHP Laravel and Laravel for Go.
-				if check.IsImplicit() {
+				// Stop evaluating remaining rules on this field after a bail
+				// marker or an implicit rule failure, matching PHP Laravel and
+				// Laravel for Go.
+				if hasBail || check.IsImplicit() {
 					break
 				}
 			}

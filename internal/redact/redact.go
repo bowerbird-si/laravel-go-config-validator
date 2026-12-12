@@ -19,8 +19,9 @@ const (
 )
 
 type walkState struct {
-	visits int
-	seen   map[uintptr]struct{}
+	visits     int
+	seen       map[uintptr]struct{}
+	seenSlices map[uintptr]int
 }
 
 // ContainsLeaf reports whether haystack contains any raw leaf (or map key,
@@ -36,7 +37,10 @@ func ContainsLeaf(value any, haystack string) bool {
 	if value == nil {
 		return strings.Contains(haystack, "null") || strings.Contains(haystack, "<nil>")
 	}
-	st := &walkState{seen: make(map[uintptr]struct{})}
+	st := &walkState{
+		seen:       make(map[uintptr]struct{}),
+		seenSlices: make(map[uintptr]int),
+	}
 	return st.walkValue(reflect.ValueOf(value), haystack, 0)
 }
 
@@ -88,7 +92,7 @@ func (st *walkState) walkValue(rv reflect.Value, haystack string, depth int) boo
 		if rv.IsNil() {
 			return false
 		}
-		if rv.Len() > 0 && !st.markSeen(rv.Pointer()) {
+		if rv.Len() > 0 && !st.markSeenSlice(rv.Pointer(), rv.Len()) {
 			return false
 		}
 		if rv.Type().Elem().Kind() == reflect.Uint8 {
@@ -163,6 +167,17 @@ func (st *walkState) markSeen(ptr uintptr) bool {
 		return false
 	}
 	st.seen[ptr] = struct{}{}
+	return true
+}
+
+func (st *walkState) markSeenSlice(ptr uintptr, length int) bool {
+	if ptr == 0 {
+		return true
+	}
+	if prevLen, exists := st.seenSlices[ptr]; exists && length <= prevLen {
+		return false
+	}
+	st.seenSlices[ptr] = length
 	return true
 }
 

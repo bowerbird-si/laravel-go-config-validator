@@ -312,3 +312,102 @@ func TestGateRegressionExtraValuesDeepCloneFilteredExtractorsAndExtractorRedacti
 		t.Fatalf("WithTypedSection returning nil pointer: err = %v, want ErrSerialization", err)
 	}
 }
+
+func TestRecheckRegressionDottedMapKeyDeepExtraBytesEachCrossBailAndExtractorSerErr(t *testing.T) {
+	// Astra #2: Dotted map key followed by slice in ValidateStruct must never leak key fragment.
+	type dottedMapCfg struct {
+		Groups map[string][]string `json:"groups"`
+	}
+	cfg := dottedMapCfg{Groups: map[string][]string{"SYNTH_PART1.SYNTH_PART2": {""}}}
+	err := laravelconfigvalidator.ValidateStruct(context.Background(), "auth", &cfg,
+		rule.Field(&cfg.Groups, rule.Each(rule.Each(rule.Required))),
+	)
+	if !errors.Is(err, configvalidator.ErrInvalidConfigValue) {
+		t.Fatalf("expected ErrInvalidConfigValue, got %v", err)
+	}
+	var inv *configvalidator.InvalidConfigError
+	if !errors.As(err, &inv) {
+		t.Fatalf("expected *InvalidConfigError, got %T", err)
+	}
+	rawJSON, _ := json.Marshal(inv)
+	for _, out := range []string{inv.Error(), fmt.Sprintf("%#v", inv), string(rawJSON), configvalidator.FormatReport(inv.Errors)} {
+		if strings.Contains(out, "SYNTH_PART1") || strings.Contains(out, "SYNTH_PART2") {
+			t.Errorf("dotted map key leaked in output: %s", out)
+		}
+	}
+
+	// Astra #3 / Sol #1: Extractor returning SerializationError with secret Section must be rewritten to registered section.
+	serClient := newTestClient(t, nil,
+		laravelconfigvalidator.WithSection("billing", func(_ *config.Config, _ *config.Env) (map[string]any, error) {
+			return nil, &configvalidator.SerializationError{Section: "SYNTH_LEAKED_SECTION_SECRET"}
+		}),
+		laravelconfigvalidator.WithRuleset("billing", []configvalidator.Rule{
+			configvalidator.Make("x").Rules(configvalidator.Required()),
+		}),
+	)
+	serErr := laravelconfigvalidator.From(serClient.Context()).Validate(serClient.Context(), "billing")
+	if !errors.Is(serErr, configvalidator.ErrSerialization) {
+		t.Fatalf("expected ErrSerialization, got %v", serErr)
+	}
+	if strings.Contains(serErr.Error(), "SYNTH_LEAKED_SECTION_SECRET") {
+		t.Errorf("extractor SerializationError leaked secret section: %v", serErr)
+	}
+	serClient.Command("config:validate --files=billing").AssertExitCode(1).AssertErrorOutputMissing("SYNTH_LEAKED_SECTION_SECRET")
+
+	// Astra #5: Deep (>32 levels) WithExtraValues must remain isolated from post-registration mutation.
+	leaf := map[string]any{"enabled": true}
+	deep := leaf
+	for range 40 {
+		deep = map[string]any{"n": deep}
+	}
+	deepPath := strings.Repeat("n.", 40) + "enabled"
+	deepClient := newTestClient(t, nil,
+		laravelconfigvalidator.WithExtraValues("deep", deep),
+		laravelconfigvalidator.WithRuleset("deep", []configvalidator.Rule{
+			configvalidator.Make(deepPath).Rules(configvalidator.Accepted()),
+		}),
+	)
+	leaf["enabled"] = false
+	if err := laravelconfigvalidator.From(deepClient.Context()).Validate(deepClient.Context(), "deep"); err != nil {
+		t.Fatalf("deep (>32) WithExtraValues mutation leaked into service: %v", err)
+	}
+
+	// Astra #10: Adapted rule.Each(rule.String) fails on non-empty []byte.
+	vBytes := configvalidator.New(configvalidator.EnvProduction).ThrowOnFailure(false)
+	passed, err := vBytes.RunInline(
+		map[string]any{"app": map[string]any{"raw": []byte("abc")}},
+		map[string][]configvalidator.Rule{
+			"app": {laravelconfigvalidator.Rule("raw", rule.Each(rule.String))},
+		},
+	)
+	if err != nil || passed {
+		t.Fatalf("rule.Each(rule.String) on []byte should fail: passed=%v err=%v", passed, err)
+	}
+
+	// Sol #3: Adapted rule.Bail stops subsequent core checks on the same Rule.
+	vBailMixed1 := configvalidator.New(configvalidator.EnvProduction).ThrowOnFailure(false)
+	_, _ = vBailMixed1.RunInline(
+		map[string]any{"app": map[string]any{"v": "9"}},
+		map[string][]configvalidator.Rule{
+			"app": {configvalidator.Make("v").Rules(
+				laravelconfigvalidator.FromValidationRule(rule.Bail),
+				configvalidator.Min(2),
+				configvalidator.Max(0),
+			)},
+		},
+	)
+	if got := len(vBailMixed1.Errors()["app.v"]); got != 1 {
+		t.Errorf("FromValidationRule(rule.Bail) + core checks reported %d errors, want 1: %#v", got, vBailMixed1.Errors()["app.v"])
+	}
+
+	vBailMixed2 := configvalidator.New(configvalidator.EnvProduction).ThrowOnFailure(false)
+	_, _ = vBailMixed2.RunInline(
+		map[string]any{"app": map[string]any{"v": "9"}},
+		map[string][]configvalidator.Rule{
+			"app": {laravelconfigvalidator.Rule("v", rule.Bail, rule.Min(2)).Rules(configvalidator.Max(0))},
+		},
+	)
+	if got := len(vBailMixed2.Errors()["app.v"]); got != 1 {
+		t.Errorf("Rule(Bail, Min) + core Max reported %d errors, want 1: %#v", got, vBailMixed2.Errors()["app.v"])
+	}
+}

@@ -89,6 +89,7 @@ const (
 	kindFilled
 	kindAccepted
 	kindProhibited
+	kindBail
 	kindCustom
 )
 
@@ -103,9 +104,14 @@ type Check struct {
 	implicit bool
 	nullable bool
 	numeric  bool
+	bail     bool
 	list     []string
 	numA     float64
 	numB     float64
+	ratA     *big.Rat
+	ratB     *big.Rat
+	rawA     string
+	rawB     string
 	customFn CustomContextFunc
 }
 
@@ -142,6 +148,20 @@ func (c Check) IsNullable() bool {
 // than character length.
 func (c Check) IsNumeric() bool {
 	return c.numeric
+}
+
+// IsBail reports whether c instructs [Validator] to stop evaluating remaining
+// checks on the field after its first failure.
+func (c Check) IsBail() bool {
+	return c.bail
+}
+
+// Bail stops evaluating remaining checks on the same [Rule] after the first
+// failure.
+//
+// PHP equivalent: "bail".
+func Bail() Check {
+	return Check{name: "bail", kind: kindBail, bail: true}
 }
 
 // Required requires the field to be present and non-empty. Missing keys, nil,
@@ -488,6 +508,8 @@ func ParseRule(spec string) (Check, error) {
 		return noArgs(Accepted())
 	case "prohibited":
 		return noArgs(Prohibited())
+	case "bail":
+		return noArgs(Bail())
 	case "in":
 		items, err := parseListArg(trimmed, rawArgs, hasArgs)
 		if err != nil {
@@ -513,23 +535,23 @@ func ParseRule(spec string) (Check, error) {
 		}
 		return EndsWith(items...), nil
 	case "min":
-		v, err := parseFiniteFloat(trimmed, rawArgs, hasArgs)
+		r, rawText, err := parseFiniteRat(trimmed, rawArgs, hasArgs)
 		if err != nil {
 			return Check{}, err
 		}
-		return Min(v), nil
+		return Check{name: "min", kind: kindMin, ratA: r, rawA: rawText}, nil
 	case "max":
-		v, err := parseFiniteFloat(trimmed, rawArgs, hasArgs)
+		r, rawText, err := parseFiniteRat(trimmed, rawArgs, hasArgs)
 		if err != nil {
 			return Check{}, err
 		}
-		return Max(v), nil
+		return Check{name: "max", kind: kindMax, ratA: r, rawA: rawText}, nil
 	case "size":
-		v, err := parseFiniteFloat(trimmed, rawArgs, hasArgs)
+		r, rawText, err := parseFiniteRat(trimmed, rawArgs, hasArgs)
 		if err != nil {
 			return Check{}, err
 		}
-		return Size(v), nil
+		return Check{name: "size", kind: kindSize, ratA: r, rawA: rawText}, nil
 	case "between":
 		parts, err := parseListArg(trimmed, rawArgs, hasArgs)
 		if err != nil {
@@ -541,15 +563,15 @@ func ParseRule(spec string) (Check, error) {
 				Reason: "between requires exactly two numeric bounds",
 			}
 		}
-		lo, err := parseFiniteFloat(trimmed, parts[0], true)
+		lo, loRaw, err := parseFiniteRat(trimmed, parts[0], true)
 		if err != nil {
 			return Check{}, err
 		}
-		hi, err := parseFiniteFloat(trimmed, parts[1], true)
+		hi, hiRaw, err := parseFiniteRat(trimmed, parts[1], true)
 		if err != nil {
 			return Check{}, err
 		}
-		return Between(lo, hi), nil
+		return Check{name: "between", kind: kindBetween, ratA: lo, ratB: hi, rawA: loRaw, rawB: hiRaw}, nil
 	default:
 		return Check{}, &RuleSpecError{
 			Rule:   trimmed,
@@ -577,22 +599,26 @@ func parseListArg(rule, raw string, hasArgs bool) ([]string, error) {
 	return items, nil
 }
 
-func parseFiniteFloat(rule, raw string, hasArgs bool) (float64, error) {
+func parseFiniteRat(rule, raw string, hasArgs bool) (*big.Rat, string, error) {
 	if !hasArgs {
-		return 0, &RuleSpecError{Rule: rule, Reason: "missing numeric argument"}
+		return nil, "", &RuleSpecError{Rule: rule, Reason: "missing numeric argument"}
 	}
 	trimmed := strings.TrimSpace(raw)
-	if trimmed == "" || strings.ContainsAny(trimmed, "_xXpP") {
-		return 0, &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
+	if trimmed == "" || strings.ContainsAny(trimmed, "/_xXpP") {
+		return nil, "", &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
 	}
 	val, err := strconv.ParseFloat(trimmed, 64)
 	if err != nil {
-		return 0, &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
+		return nil, "", &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
 	}
 	if math.IsNaN(val) || math.IsInf(val, 0) {
-		return 0, &RuleSpecError{Rule: rule, Reason: "numeric argument must be finite"}
+		return nil, "", &RuleSpecError{Rule: rule, Reason: "numeric argument must be finite"}
 	}
-	return val, nil
+	r, ok := new(big.Rat).SetString(trimmed)
+	if !ok {
+		return nil, "", &RuleSpecError{Rule: rule, Reason: "invalid numeric argument"}
+	}
+	return r, trimmed, nil
 }
 
 // evaluate runs c against a single field. It returns nil on pass or one or more
@@ -604,7 +630,7 @@ func (c Check) evaluate(ctx context.Context, attribute string, present bool, val
 	}
 
 	switch c.kind {
-	case kindNullable:
+	case kindNullable, kindBail:
 		return nil
 	case kindRequired:
 		if isEmptyValue(value) {
@@ -673,30 +699,31 @@ func (c Check) evaluate(ctx context.Context, attribute string, present bool, val
 		return nil
 	case kindMin:
 		size, ok := measureRat(value, isNumericField)
-		bound := finiteRat(c.numA)
+		bound, text := c.boundA()
 		if !ok || bound == nil || size.Cmp(bound) < 0 {
-			return fail(formatMinMessage(attribute, value, isNumericField, c.numA))
+			return fail(formatMinMessage(attribute, value, isNumericField, text))
 		}
 		return nil
 	case kindMax:
 		size, ok := measureRat(value, isNumericField)
-		bound := finiteRat(c.numA)
+		bound, text := c.boundA()
 		if !ok || bound == nil || size.Cmp(bound) > 0 {
-			return fail(formatMaxMessage(attribute, value, isNumericField, c.numA))
+			return fail(formatMaxMessage(attribute, value, isNumericField, text))
 		}
 		return nil
 	case kindBetween:
 		size, ok := measureRat(value, isNumericField)
-		lo, hi := finiteRat(c.numA), finiteRat(c.numB)
+		lo, loText := c.boundA()
+		hi, hiText := c.boundB()
 		if !ok || lo == nil || hi == nil || size.Cmp(lo) < 0 || size.Cmp(hi) > 0 {
-			return fail(formatBetweenMessage(attribute, value, isNumericField, c.numA, c.numB))
+			return fail(formatBetweenMessage(attribute, value, isNumericField, loText, hiText))
 		}
 		return nil
 	case kindSize:
 		size, ok := measureRat(value, isNumericField)
-		expected := finiteRat(c.numA)
+		expected, text := c.boundA()
 		if !ok || expected == nil || size.Cmp(expected) != 0 {
-			return fail(formatSizeMessage(attribute, value, isNumericField, c.numA))
+			return fail(formatSizeMessage(attribute, value, isNumericField, text))
 		}
 		return nil
 	case kindStartsWith:
@@ -813,8 +840,21 @@ func (c Check) sanitizeCustomError(attribute string, value any, err error) evalF
 	return evalFailure{msg: msg, ruleName: ruleName}
 }
 
-func formatMinMessage(attribute string, value any, isNumericField bool, min float64) string {
-	n := fmtNum(min)
+func (c Check) boundA() (*big.Rat, string) {
+	if c.ratA != nil {
+		return c.ratA, c.rawA
+	}
+	return finiteDecimalRat(c.numA, 64), fmtNum(c.numA)
+}
+
+func (c Check) boundB() (*big.Rat, string) {
+	if c.ratB != nil {
+		return c.ratB, c.rawB
+	}
+	return finiteDecimalRat(c.numB, 64), fmtNum(c.numB)
+}
+
+func formatMinMessage(attribute string, value any, isNumericField bool, n string) string {
 	if _, ok := asStringStrict(value); ok && !isNumericField {
 		return fmt.Sprintf("The %s field must be at least %s characters.", attribute, n)
 	}
@@ -824,8 +864,7 @@ func formatMinMessage(attribute string, value any, isNumericField bool, min floa
 	return fmt.Sprintf("The %s field must be at least %s.", attribute, n)
 }
 
-func formatMaxMessage(attribute string, value any, isNumericField bool, max float64) string {
-	n := fmtNum(max)
+func formatMaxMessage(attribute string, value any, isNumericField bool, n string) string {
 	if _, ok := asStringStrict(value); ok && !isNumericField {
 		return fmt.Sprintf("The %s field must not be greater than %s characters.", attribute, n)
 	}
@@ -835,8 +874,7 @@ func formatMaxMessage(attribute string, value any, isNumericField bool, max floa
 	return fmt.Sprintf("The %s field must not be greater than %s.", attribute, n)
 }
 
-func formatBetweenMessage(attribute string, value any, isNumericField bool, lo, hi float64) string {
-	a, b := fmtNum(lo), fmtNum(hi)
+func formatBetweenMessage(attribute string, value any, isNumericField bool, a, b string) string {
 	if _, ok := asStringStrict(value); ok && !isNumericField {
 		return fmt.Sprintf("The %s field must be between %s and %s characters.", attribute, a, b)
 	}
@@ -846,8 +884,7 @@ func formatBetweenMessage(attribute string, value any, isNumericField bool, lo, 
 	return fmt.Sprintf("The %s field must be between %s and %s.", attribute, a, b)
 }
 
-func formatSizeMessage(attribute string, value any, isNumericField bool, expected float64) string {
-	n := fmtNum(expected)
+func formatSizeMessage(attribute string, value any, isNumericField bool, n string) string {
 	if _, ok := asStringStrict(value); ok && !isNumericField {
 		return fmt.Sprintf("The %s field must be %s characters.", attribute, n)
 	}
@@ -868,11 +905,18 @@ func isFinite(v float64) bool {
 	return !math.IsNaN(v) && !math.IsInf(v, 0)
 }
 
-func finiteRat(v float64) *big.Rat {
+// finiteDecimalRat converts a finite IEEE-754 float to its exact shortest
+// decimal rational so Go float64 values (e.g. 5e-13, 0.1) compare consistently
+// with JSON-decoded json.Number values and decimal rule bounds.
+func finiteDecimalRat(v float64, bits int) *big.Rat {
 	if !isFinite(v) {
 		return nil
 	}
-	return new(big.Rat).SetFloat64(v)
+	r, ok := new(big.Rat).SetString(strconv.FormatFloat(v, 'g', -1, bits))
+	if !ok {
+		return nil
+	}
+	return r
 }
 
 func isNilValue(value any) bool {
@@ -1069,10 +1113,10 @@ func parseNumericRat(value any) (*big.Rat, bool) {
 	case uint64:
 		return new(big.Rat).SetInt(new(big.Int).SetUint64(v)), true
 	case float32:
-		r := finiteRat(float64(v))
+		r := finiteDecimalRat(float64(v), 32)
 		return r, r != nil
 	case float64:
-		r := finiteRat(v)
+		r := finiteDecimalRat(v, 64)
 		return r, r != nil
 	case json.Number:
 		return parseStrictRatString(v.String())
@@ -1086,7 +1130,7 @@ func parseNumericRat(value any) (*big.Rat, bool) {
 	case rv.CanUint():
 		return new(big.Rat).SetInt(new(big.Int).SetUint64(rv.Uint())), true
 	case rv.CanFloat():
-		r := finiteRat(rv.Float())
+		r := finiteDecimalRat(rv.Float(), rv.Type().Bits())
 		return r, r != nil
 	case rv.Kind() == reflect.String:
 		return parseStrictRatString(rv.String())
@@ -1227,7 +1271,7 @@ func hasValidPercentEscapes(s string) bool {
 }
 
 func isValidURL(s string) bool {
-	if s == "" || !hasValidPercentEscapes(s) {
+	if s == "" || !utf8.ValidString(s) || !hasValidPercentEscapes(s) {
 		return false
 	}
 	if strings.ContainsFunc(s, func(r rune) bool {
@@ -1311,7 +1355,7 @@ func isValidDNSLabel(label string) bool {
 }
 
 func isValidEmail(s string) bool {
-	if len(s) == 0 || len(s) > 254 {
+	if len(s) == 0 || len(s) > 254 || !utf8.ValidString(s) {
 		return false
 	}
 	if strings.ContainsFunc(s, func(r rune) bool { return unicode.IsSpace(r) || unicode.IsControl(r) }) {

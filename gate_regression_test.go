@@ -371,3 +371,76 @@ func TestGateRegressionNilTargetStaleErrorsCancelTrailingDotAndDuplicateRules(t 
 		t.Errorf("unexpected Validator formatting: %q", valSummary)
 	}
 }
+
+func TestRecheckRegressionAliasedSlicesExactParseBoundsStructFloatAndInvalidUTF8Email(t *testing.T) {
+	// Astra #3 / Sol #1: Shorter slice sharing backing array with longer slice must not hide tail secret.
+	backing := []string{"public", "SYNTH_ALIASED_SLICE_TAIL_SECRET"}
+	type aliased struct {
+		Short []string
+		Full  []string
+	}
+	vAlias := configvalidator.New(configvalidator.EnvProduction).ThrowOnFailure(false)
+	passed, err := vAlias.RunInline(
+		map[string]any{"app": map[string]any{"s": aliased{Short: backing[:1], Full: backing}}},
+		map[string][]configvalidator.Rule{
+			"app": {configvalidator.Make("s").Custom("leaky", func(_ string, _ any) error {
+				return errors.New("tail: " + backing[1])
+			})},
+		},
+	)
+	if err != nil || passed {
+		t.Fatalf("expected failure: passed=%v err=%v", passed, err)
+	}
+	if strings.Contains(vAlias.Errors()["app.s"][0], "SYNTH_ALIASED_SLICE_TAIL_SECRET") {
+		t.Errorf("aliased slice tail leaked: %q", vAlias.Errors()["app.s"][0])
+	}
+
+	// Astra #11 / Sol #6: ParseRule keeps exact rational bounds for large ints and decimals.
+	minLarge, err := configvalidator.ParseRule("min:9007199254740993")
+	if err != nil {
+		t.Fatalf("ParseRule min large: %v", err)
+	}
+	vLarge := configvalidator.New(configvalidator.EnvProduction).ThrowOnFailure(false)
+	if ok, _ := vLarge.RunInline(
+		map[string]any{"app": map[string]any{"n": int64(9007199254740992)}},
+		map[string][]configvalidator.Rule{"app": {configvalidator.Make("n").Rules(configvalidator.Integer(), minLarge)}},
+	); ok {
+		t.Error("ParseRule(min:9007199254740993) should reject 9007199254740992")
+	}
+	if ok, _ := vLarge.RunInline(
+		map[string]any{"app": map[string]any{"n": int64(9007199254740993)}},
+		map[string][]configvalidator.Rule{"app": {configvalidator.Make("n").Rules(configvalidator.Integer(), minLarge)}},
+	); !ok {
+		t.Error("ParseRule(min:9007199254740993) should accept 9007199254740993")
+	}
+
+	sizeDecimal, err := configvalidator.ParseRule("size:0.1")
+	if err != nil {
+		t.Fatalf("ParseRule size:0.1: %v", err)
+	}
+	if ok, _ := vLarge.RunInline(
+		map[string]any{"app": map[string]any{"n": "0.1"}},
+		map[string][]configvalidator.Rule{"app": {configvalidator.Make("n").Rules(configvalidator.Numeric(), sizeDecimal)}},
+	); !ok {
+		t.Errorf("ParseRule(size:0.1) should accept numeric string \"0.1\": %v", vLarge.Errors())
+	}
+
+	// Sol #6: ValidateStruct float64 equal to Size(5e-13) passes after JSON conversion.
+	type smallFloat struct {
+		Val float64 `json:"val"`
+	}
+	if ok, err := vLarge.ValidateStruct("num", smallFloat{Val: 5e-13}, []configvalidator.Rule{
+		configvalidator.Make("val").Rules(configvalidator.Numeric(), configvalidator.Size(5e-13)),
+	}); err != nil || !ok {
+		t.Fatalf("ValidateStruct float64(5e-13) with Size(5e-13) should pass: ok=%v err=%v errors=%v", ok, err, vLarge.Errors())
+	}
+
+	// Astra #12: Invalid UTF-8 bytes in unquoted local part of email are rejected.
+	badUTF8Email := "a" + string([]byte{0xff}) + "@example.org"
+	if ok, _ := vLarge.RunInline(
+		map[string]any{"mail": map[string]any{"from": badUTF8Email}},
+		map[string][]configvalidator.Rule{"mail": {configvalidator.Make("from").Rules(configvalidator.Email())}},
+	); ok {
+		t.Error("Email() should reject invalid UTF-8 byte sequence")
+	}
+}

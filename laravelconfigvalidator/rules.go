@@ -108,6 +108,8 @@ func isNilRuleValue(rv reflect.Value, depth int) bool {
 type preparedRules struct {
 	rules    []validation.Rule
 	implicit bool
+	hasBail  bool
+	hasEach  bool
 	hasNil   bool
 }
 
@@ -122,6 +124,8 @@ func prepareFrameworkRules(input []validation.Rule, log *[]string) preparedRules
 			sub := prepareFrameworkRules(group.UnwrapRules(), log)
 			res.rules = append(res.rules, sub.rules...)
 			res.implicit = res.implicit || sub.implicit
+			res.hasBail = res.hasBail || sub.hasBail
+			res.hasEach = res.hasEach || sub.hasEach
 			res.hasNil = res.hasNil || sub.hasNil
 			continue
 		}
@@ -142,11 +146,13 @@ func prepareFrameworkRules(input []validation.Rule, log *[]string) preparedRules
 				wrappedEach = wrappedEach.Invalid(invalid)
 			}
 			res.rules = append(res.rules, wrappedEach)
+			res.hasEach = true
 			// rule.Each does not run on empty/absent parent fields unless
 			// sibling implicit rules are present.
 			continue
 		}
 		if b, ok := r.(interface{ Bail() bool }); ok && b.Bail() {
+			res.hasBail = true
 			res.rules = append(res.rules, r)
 			continue
 		}
@@ -158,7 +164,7 @@ func prepareFrameworkRules(input []validation.Rule, log *[]string) preparedRules
 	return res
 }
 
-func fromValidationRuleGroup(rules []validation.Rule) configvalidator.Check {
+func fromValidationRuleGroup(rules []validation.Rule) (configvalidator.Check, bool) {
 	cloned := slices.Clone(rules)
 	probe := prepareFrameworkRules(cloned, nil)
 	if probe.hasNil {
@@ -167,13 +173,17 @@ func fromValidationRuleGroup(rules []validation.Rule) configvalidator.Check {
 				msg:      fmt.Sprintf("The %s field failed validation.", attribute),
 				ruleName: "custom",
 			}
-		})
+		}), probe.hasBail
 	}
 	if len(probe.rules) == 0 {
 		// e.g. rule.When(false, ...) expands to no active rules.
 		return configvalidator.CustomContext("custom", false, func(_ context.Context, _ string, _ bool, _ any) error {
 			return nil
-		})
+		}), false
+	}
+	if probe.hasBail && len(probe.rules) == 1 {
+		// Standalone rule.Bail acts as a field-level bail marker across sibling checks.
+		return configvalidator.Bail(), false
 	}
 
 	return configvalidator.CustomContext("custom", probe.implicit, func(ctx context.Context, attribute string, present bool, value any) error {
@@ -193,7 +203,7 @@ func fromValidationRuleGroup(rules []validation.Rule) configvalidator.Check {
 			}
 		}
 
-		normalized := normalizeFrameworkValue(value, 0)
+		normalized := normalizeFrameworkValue(value, prepared.hasEach, 0)
 		target := &singleFieldWrapper{Value: normalized}
 		data := map[string]any{}
 		if present {
@@ -242,51 +252,67 @@ func fromValidationRuleGroup(rules []validation.Rule) configvalidator.Check {
 			return out[0]
 		}
 		return multiValidationError{errs: out}
-	})
+	}), probe.hasBail
 }
 
 // normalizeFrameworkValue converts typed Go slices and string-keyed maps (such
 // as []string or map[string]string) into []any / map[string]any so
 // go.laravel.com/validation's Input.Data traversal (for rule.Each) inspects
-// every element. []byte is preserved as-is.
-func normalizeFrameworkValue(v any, depth int) any {
+// every element. When expandBytes is true (for rule.Each), []byte is also
+// expanded to []any of byte values so Each validates its elements.
+func normalizeFrameworkValue(v any, expandBytes bool, depth int) any {
 	if v == nil || depth > 32 {
 		return v
 	}
 	switch x := v.(type) {
 	case []byte:
-		return x
+		if !expandBytes {
+			return x
+		}
+		out := make([]any, len(x))
+		for i, b := range x {
+			out[i] = int(b)
+		}
+		return out
 	case map[string]any:
 		out := make(map[string]any, len(x))
 		for k, val := range x {
-			out[k] = normalizeFrameworkValue(val, depth+1)
+			out[k] = normalizeFrameworkValue(val, expandBytes, depth+1)
 		}
 		return out
 	case []any:
 		out := make([]any, len(x))
 		for i, elem := range x {
-			out[i] = normalizeFrameworkValue(elem, depth+1)
+			out[i] = normalizeFrameworkValue(elem, expandBytes, depth+1)
 		}
 		return out
 	}
 	rv := reflect.ValueOf(v)
 	switch rv.Kind() {
 	case reflect.Slice:
-		if rv.IsNil() || rv.Type().Elem().Kind() == reflect.Uint8 {
+		if rv.IsNil() || (!expandBytes && rv.Type().Elem().Kind() == reflect.Uint8) {
 			return v
 		}
 		out := make([]any, rv.Len())
 		for i := range rv.Len() {
-			out[i] = normalizeFrameworkValue(rv.Index(i).Interface(), depth+1)
+			if rv.Type().Elem().Kind() == reflect.Uint8 {
+				out[i] = int(rv.Index(i).Uint())
+			} else {
+				out[i] = normalizeFrameworkValue(rv.Index(i).Interface(), expandBytes, depth+1)
+			}
 		}
 		return out
 	case reflect.Array:
-		if rv.Type().Elem().Kind() == reflect.Uint8 {
+		if !expandBytes && rv.Type().Elem().Kind() == reflect.Uint8 {
 			return v
 		}
 		out := make([]any, rv.Len())
 		for i := range rv.Len() {
-			out[i] = normalizeFrameworkValue(rv.Index(i).Interface(), depth+1)
+			if rv.Type().Elem().Kind() == reflect.Uint8 {
+				out[i] = int(rv.Index(i).Uint())
+			} else {
+				out[i] = normalizeFrameworkValue(rv.Index(i).Interface(), expandBytes, depth+1)
+			}
 		}
 		return out
 	case reflect.Map:
@@ -296,7 +322,7 @@ func normalizeFrameworkValue(v any, depth int) any {
 		out := make(map[string]any, rv.Len())
 		iter := rv.MapRange()
 		for iter.Next() {
-			out[iter.Key().String()] = normalizeFrameworkValue(iter.Value().Interface(), depth+1)
+			out[iter.Key().String()] = normalizeFrameworkValue(iter.Value().Interface(), expandBytes, depth+1)
 		}
 		return out
 	}
@@ -305,32 +331,38 @@ func normalizeFrameworkValue(v any, depth int) any {
 
 // FromValidationRule adapts a single Laravel for Go [validation.Rule] (such as
 // [rule.Required], [rule.URL], [rule.Email], [rule.In], [rule.Min],
-// [rule.Timezone], [rule.Each], [rule.When], or [rule.Func]) into a
-// [configvalidator.Check].
+// [rule.Timezone], [rule.Each], [rule.When], [rule.Bail], or [rule.Func]) into
+// a [configvalidator.Check].
 //
 // The adapted check evaluates r through [go.laravel.com/validation], preserves
-// dotted configuration key names as :attribute, preserves r's Implicit()
-// behavior, exposes the failing rule name for [configvalidator.Rule.Messages]
-// overrides, and redacts any message that would leak a raw configuration value
-// or map key.
+// dotted configuration key names as :attribute, preserves r's Implicit() and
+// Bail() behavior, exposes the failing rule name for
+// [configvalidator.Rule.Messages] overrides, and redacts any message that would
+// leak a raw configuration value or map key.
 //
 // Passing nil or a typed nil rule (such as rule.Func(nil) or (*rule.Check)(nil))
 // returns a check that fails closed without panicking.
 func FromValidationRule(r validation.Rule) configvalidator.Check {
-	return fromValidationRuleGroup([]validation.Rule{r})
+	check, _ := fromValidationRuleGroup([]validation.Rule{r})
+	return check
 }
 
 // FromValidationRules converts one or more Laravel for Go [validation.Rule]
 // values into a [configvalidator.Check] slice evaluated together as a single
 // framework validation group so [rule.Bail], [rule.When], and [rule.Each]
-// preserve their Laravel for Go semantics.
+// preserve their Laravel for Go semantics across both adapted and subsequent
+// core checks on the same [configvalidator.Rule].
 //
 // Passing any nil or typed nil rule returns a fail-closed check.
 func FromValidationRules(rules ...validation.Rule) []configvalidator.Check {
 	if len(rules) == 0 {
 		return nil
 	}
-	return []configvalidator.Check{fromValidationRuleGroup(rules)}
+	check, hasBail := fromValidationRuleGroup(rules)
+	if hasBail && !check.IsBail() {
+		return []configvalidator.Check{configvalidator.Bail(), check}
+	}
+	return []configvalidator.Check{check}
 }
 
 // Rule creates a [configvalidator.Rule] for fieldName using Laravel for Go
@@ -444,9 +476,10 @@ func sanitizeStructPath(rootType reflect.Type, path string) (string, bool) {
 			out[i] = seg
 			cur = unwrapType(cur.Elem())
 		case reflect.Map:
+			// A map key itself may contain dots, so the remaining flattened
+			// path cannot be split unambiguously; fail closed by truncating at "*".
 			out[i] = "*"
-			redacted = true
-			cur = unwrapType(cur.Elem())
+			return strings.Join(out[:i+1], "."), true
 		default:
 			out[i] = "*"
 			redacted = true
