@@ -55,7 +55,7 @@ laravelconfigvalidator.WithRuleset("app", []configvalidator.Rule{
 Every deliberate divergence is recorded in [`parity.toml`](../parity.toml):
 
 1. **Go code rulesets instead of PHP files (`validator.run`, `command.make-config-validation`):** Go applications compile statically and do not dynamically `require` files from `config-validation/*.php`. Register rulesets in Go code with `Validator.RegisterRuleset` or `laravelconfigvalidator.WithRuleset`. Section filtering (`--files=app,mail`) validates only the requested sections and rejects unknown section names (PHP's `--path` flag is omitted, and PHP succeeds when at least one listed file exists even if another name is missing). `make:config-validation` is omitted because there are no PHP stub files to generate.
-2. **No raw config values in command output (`command.config-validate-no-value-leak`):** PHP's `validate-config.blade.php` prints each failing field's raw value (`config($configField)`), which exposes secrets like `APP_KEY` or database passwords in terminal and CI logs. Both `configvalidator.FormatReport` and `config:validate` intentionally print only the dotted key name and failed rule messages.
+2. **No raw config values in command output (`command.config-validate-no-value-leak`):** The command prints only the config key names and the failed rule messages, never the values.
 
 ## Migration traps
 

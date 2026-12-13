@@ -145,7 +145,7 @@ id = "command.config-validate-no-value-leak"
 upstream = "validate-config.blade.php command output"
 status = "diverged"
 core = true
-reason = "Security improvement: PHP's validate-config.blade.php prints raw config values; this port intentionally prints only dotted config key names and failed rule messages so secrets (app keys, DB passwords, API tokens) never leak."
+reason = "The command prints only the config key names and the failed rule messages, never the values."
 tests = ["security_test.go::TestSecurityNeverLeaksConfigValues", "laravelconfigvalidator/laravelconfigvalidator_test.go::TestCommandEnvironmentOverrideAndSecretRedaction", "laravelconfigvalidator/laravelconfigvalidator_test.go::TestProviderBootValidationValidAndInvalidWithoutSecretLeak"]
 
 [[ability]]
