@@ -92,7 +92,7 @@ Every ability is listed in [`parity.toml`](https://github.com/bowerbird-si/larav
 Every deliberate difference is recorded in [`parity.toml`](parity.toml) and detailed in [Migrating from PHP](docs/migrating-from-php.md):
 
 - **Rulesets are Go code (`validator.run`, `command.make-config-validation`):** instead of dynamically requiring PHP files from `config-validation/*.php`, register rulesets in Go with `Validator.RegisterRuleset` or `laravelconfigvalidator.WithRuleset`. Section filtering (`--files=app,mail`) is preserved, and `make:config-validation` is omitted because there are no PHP stub files to generate.
-- **No raw config values in command output (`command.config-validate-no-value-leak`):** PHP's `validate-config.blade.php` prints raw config values. `FormatReport` and `config:validate` intentionally print only dotted config key names and failed rule messages so secrets (application keys, database passwords, API tokens) never leak.
+- **No raw config values in command output (`command.config-validate-no-value-leak`):** The command prints only the config key names and the failed rule messages, never the values.
 
 ## Installation and configuration
 

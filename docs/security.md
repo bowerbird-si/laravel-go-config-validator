@@ -4,7 +4,7 @@ How laravel-go-config-validator keeps raw configuration values out of errors and
 
 ## Secret-value guarantees
 
-Unlike PHP's `validate-config.blade.php` view—which prints `config($configField)` next to every failing rule—this package never prints raw configuration values:
+This package never prints raw configuration values:
 
 - Built-in rule failure messages name only the dotted configuration key and rule constraint (for example `The app.key field is required.`).
 - `InvalidConfigError.Error()`, `%v`/`%+v`/`%#v` formatting on `Validator`, `*Validator`, `Service`, and `*Service`, `FormatReport()` over package-produced errors, and `config:validate` output contain no configuration values.
