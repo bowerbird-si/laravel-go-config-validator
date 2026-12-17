@@ -6,7 +6,7 @@
 
 Go port of [`ashallendesign/laravel-config-validator`](https://github.com/ash-jc-allen/laravel-config-validator) 3.0.0: validate application configuration at boot or via `config:validate`, without printing config values.
 
-The module has two packages. The root `configvalidator` package imports only the Go standard library and builds on 32-bit `GOARCH=386`: it provides the immutable `Rule` builder, built-in and custom validation checks, the `Validator` runner, typed errors, default rulesets, and secret-safe report formatting. `laravelconfigvalidator` integrates with Laravel for Go v0.3.0, reusing `go.laravel.com/validation` rules, checking configuration at boot, and registering the `config:validate` console command.
+The module has two packages. The root `configvalidator` package imports only the Go standard library and builds on 32-bit `GOARCH=386`: it provides the immutable `Rule` builder, built-in and custom validation checks, the `Validator` runner, typed errors, default rulesets, and secret-safe report formatting. `laravelconfigvalidator` integrates with Laravel for Go v0.4.0, reusing `go.laravel.com/validation` rules, checking configuration at boot, and registering the `config:validate` console command.
 
 ## Quick start
 
@@ -103,7 +103,7 @@ See the [guide](docs/index.md), [Getting started](docs/getting-started.md), [Coo
 <!-- kit:compatibility -->
 | Module | Framework | Lowest supported | Latest tested | Go |
 | --- | --- | --- | --- | --- |
-| `github.com/bowerbird-si/laravel-go-config-validator` | `go.laravel.com` v0.3.0 | v0.3.0 | v0.3.0 | 1.27 |
+| `github.com/bowerbird-si/laravel-go-config-validator` | `go.laravel.com` v0.4.0 | v0.4.0 | v0.4.0 | 1.27 |
 <!-- /kit:compatibility -->
 
 <!-- kit:counts -->

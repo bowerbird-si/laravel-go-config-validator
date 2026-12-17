@@ -1,5 +1,5 @@
 tagline = "Validate Laravel for Go application configuration at boot or with config:validate, without printing secret values."
-lead = "Go port of `ashallendesign/laravel-config-validator` v3.0.0, verified against 16 shared PHP 8.4 fixtures. Includes a standard-library-only core with immutable `Rule` builder, built-in and custom checks, and secret-safe reporting, plus a Laravel for Go v0.3.0 adapter that reuses `go.laravel.com/validation` rules, checks config at boot, and registers `config:validate`."
+lead = "Go port of `ashallendesign/laravel-config-validator` v3.0.0, verified against 16 shared PHP 8.4 fixtures. Includes a standard-library-only core with immutable `Rule` builder, built-in and custom checks, and secret-safe reporting, plus a Laravel for Go v0.4.0 adapter that reuses `go.laravel.com/validation` rules, checks config at boot, and registers `config:validate`."
 install = "go get github.com/bowerbird-si/laravel-go-config-validator"
 
 [[feature]]

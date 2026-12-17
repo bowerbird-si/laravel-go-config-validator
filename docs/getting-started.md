@@ -5,7 +5,7 @@ Install laravel-go-config-validator, run a standalone validation check, and wire
 ## Prerequisites
 
 - Go 1.27 or newer.
-- Optional: Laravel for Go (`go.laravel.com` v0.3.0) when using the `laravelconfigvalidator` package. The root `configvalidator` package uses only the Go standard library.
+- Optional: Laravel for Go (`go.laravel.com` v0.4.0) when using the `laravelconfigvalidator` package. The root `configvalidator` package uses only the Go standard library.
 
 ## Install
 
