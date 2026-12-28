@@ -1,5 +1,5 @@
 // Package laravelconfigvalidator integrates github.com/bowerbird-si/laravel-go-config-validator
-// with Laravel for Go v0.3.0.
+// with Laravel for Go v0.7.0.
 //
 // It provides:
 //   - [Package] and [New] (service provider registering [*Service], optional

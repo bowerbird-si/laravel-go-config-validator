@@ -7,7 +7,7 @@
 // [Check] validation rules, the [Validator] runner, typed errors, default
 // rulesets, and secret-safe [FormatReport] formatting.
 //
-// For Laravel for Go v0.3.0 integration—including reusing go.laravel.com/validation
+// For Laravel for Go v0.7.0 integration—including reusing go.laravel.com/validation
 // rules, boot-time validation, and the `config:validate` console command—import
 // the sibling package github.com/bowerbird-si/laravel-go-config-validator/laravelconfigvalidator.
 //

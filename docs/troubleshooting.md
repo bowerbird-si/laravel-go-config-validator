@@ -34,5 +34,5 @@ Diagnose and fix common configuration validation errors, missing ruleset failure
 
 ## `GOARCH=386` build failure in `laravelconfigvalidator`
 
-- **Cause:** `go.laravel.com` v0.3.0's `pagination` package overflows 32-bit `int` constants on `GOARCH=386`.
+- **Cause:** `go.laravel.com` v0.7.0's `pagination` package overflows 32-bit `int` constants on `GOARCH=386`.
 - **Fix:** The root `configvalidator` package has zero framework dependencies and builds and tests cleanly on `GOARCH=386`. Exclude `laravelconfigvalidator` from 32-bit builds or upgrade when the framework resolves the 32-bit issue.
